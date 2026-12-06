@@ -840,12 +840,12 @@ fn test_control_flow_test_via_ct_print_full() {
 
     // ----- Counts -----------------------------------------------------
     // 1 absolute top-level step + 1 function-entry step at compute's
-    // signature line + 5 step events for the five `let`-bindings
-    // inside compute (raw, sign, bonus, combined, result) + 1 step
-    // at compute's return line + 1 step at main's return line = 9
-    // step events.  Only `compute` is recorded as a call.
+    // signature line + 5 `let`-binding steps (raw, sign, bonus,
+    // combined, result) + 3 loop-index steps (i = 0, 1, 2) + 3 loop
+    // assignment steps (result = 301, 302, 304) + 1 step at compute's
+    // return line + 1 step at main's return line = 15 step events.
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(9), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(15), "steps; counts={counts}");
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -857,16 +857,13 @@ fn test_control_flow_test_via_ct_print_full() {
     );
     assert_eq!(
         counts["values"].as_u64(),
-        Some(9),
+        Some(15),
         "values; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 9 step + 2 call_entry + 2 call_exit = 13 events.  One of the two
-    // call frames is `<toplevel>`, the call tree's root that `start`
-    // opens at depth 0 and the recorder closes on exit
-    // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 13, "events.len()");
+    // 15 step + 2 call_entry + 2 call_exit = 19 events.
+    assert_eq!(events.len(), 19, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence ---------------------------------------------
@@ -879,12 +876,15 @@ fn test_control_flow_test_via_ct_print_full() {
     );
 
     // ----- Decoded variable values -----------------------------------
-    // The structured evaluator surfaces every let-binding:
+    // The structured evaluator surfaces every let-binding and each
+    // per-iteration loop index and reassignment without destructive
+    // post-execution overwrite:
     //   raw=7
     //   sign = if raw > 5 { 1 } else { 2 }                -> 1
     //   bonus = sign == 1 ? 300 : 100                     -> 300
     //   combined = sign + bonus                           -> 301
-    //   result = combined; for i in 0..3 { result += i }  -> 304
+    //   result = combined                                 -> 301
+    //   for i in 0..3 { result += i }                     -> i=0,301; i=1,302; i=2,304
     assert_eq!(
         observed_var_sequence(&doc),
         vec![
@@ -892,6 +892,12 @@ fn test_control_flow_test_via_ct_print_full() {
             ("sign".to_string(), 1),
             ("bonus".to_string(), 300),
             ("combined".to_string(), 301),
+            ("result".to_string(), 301),
+            ("i".to_string(), 0),
+            ("result".to_string(), 301),
+            ("i".to_string(), 1),
+            ("result".to_string(), 302),
+            ("i".to_string(), 2),
             ("result".to_string(), 304),
         ]
     );
@@ -913,6 +919,12 @@ fn test_control_flow_test_full_chain_decodes() {
         ("sign".into(), 1),
         ("bonus".into(), 300),
         ("combined".into(), 301),
+        ("result".into(), 301),
+        ("i".into(), 0),
+        ("result".into(), 301),
+        ("i".into(), 1),
+        ("result".into(), 302),
+        ("i".into(), 2),
         ("result".into(), 304),
     ];
     assert_eq!(observed_var_sequence(&doc), expected);
@@ -1164,37 +1176,30 @@ fn test_assert_test_via_ct_print_full() {
 
     // ----- Counts ----------------------------------------------------
     // 1 absolute top-level step + 1 function-entry step at compute's
-    // signature line (anchors compute's call_entry) + 3 step events
-    // for the three let-bindings inside compute (a, b, sum_val) + 1
-    // step at compute's return line + 1 step at main's return line
-    // = 7 steps.  Only `compute` is recorded as a call.  Two
-    // io_events surface the `assert_eq(...)` and `assert(...)` calls
-    // inside compute (lines 15 and 17 of the fixture) -- emitted by
-    // the structured evaluator's reachable-only path so downstream
-    // consumers see the assertions even though the source-level
-    // expression compiler does not yet evaluate them at runtime.
+    // signature line + 3 let-binding steps (a, b, sum_val) + 2 steps
+    // for the two passing assertions (lines 15 and 17) + 1 step at
+    // compute's return line + 1 step at main's return line = 9 steps.
+    // Passing assertions do not emit error io_events (only failed
+    // assertions emit Error events and abort execution).
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(7), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(9), "steps; counts={counts}");
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(counts["calls"].as_u64(), Some(2), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(2),
+        Some(0),
         "io_events; counts={counts}"
     );
     assert_eq!(
         counts["values"].as_u64(),
-        Some(7),
+        Some(9),
         "values; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 7 steps + 2 call_entry + 2 call_exit + 2 io = 13 events.  One of
-    // the two call frames is `<toplevel>`, the call tree's root that
-    // `start` opens at depth 0 and the recorder closes on exit
-    // (trace-events.md, "Recorder Integration — Starting a Recording").
+    // 9 steps + 2 call_entry + 2 call_exit = 13 events.
     assert_eq!(events.len(), 13, "events.len()");
     assert_step_indices_monotonic(&doc);
 
@@ -1207,10 +1212,6 @@ fn test_assert_test_via_ct_print_full() {
     );
 
     // ----- Exact decoded values --------------------------------------
-    // The three integer let-bindings round-trip; the two assert
-    // statements (lines 15 and 17) surface separately as io_events
-    // (asserted via counts["io_events"] above and the dedicated
-    // `test_assert_test_emits_assert_events` test).
     assert_eq!(
         observed_var_sequence(&doc),
         vec![
@@ -1220,19 +1221,15 @@ fn test_assert_test_via_ct_print_full() {
         ]
     );
 
-    // ----- Assert events surface their source text -------------------
-    // Each io_event carries the verbatim `assert(...)` / `assert_eq(...)`
-    // expression in its `text` field; pinning those lets a future
-    // change to the static-sweep emit path catch any regression in
-    // the surfaced payload (e.g. accidentally trimming the wrapper).
+    // Passing assertions must not emit spurious error IO events.
     let io_texts: Vec<&str> = events
         .iter()
         .filter(|e| e["kind"] == "io")
         .filter_map(|e| e["text"].as_str())
         .collect();
-    assert_eq!(
-        io_texts,
-        vec!["assert_eq(a + b, 9u32)", "assert(sum_val > 0u32)"]
+    assert!(
+        io_texts.is_empty(),
+        "passing assertions should not emit error IO events; got {io_texts:?}"
     );
 
     // ----- Return value carries the final sum_val --------------------
@@ -1266,20 +1263,22 @@ fn test_assert_test_via_ct_print_full() {
     assert_eq!(returns, vec![9]);
 }
 
-/// Pins the io_event count for `assert_test.leo` at exactly two --
-/// one io_event per `assert` / `assert_eq` call on the passing path.
-/// This complements `test_assert_test_via_ct_print_full` (which
-/// asserts on the full event shape) by isolating the io_event count
-/// in a small focused check that's easy to grep for when adjusting
-/// the static-sweep emit path in `tracer.rs`.
+/// Pins that passing assertions in `assert_test.leo` emit source steps
+/// without producing spurious Error io_events (only failed assertions emit
+/// `LeoAssertFailed` / `LeoAssertEqFailed` errors and halt execution).
 #[test]
 fn test_assert_test_emits_assert_events() {
     let (doc, _) = record_and_dump_full("test_assert_test_emits_assert_events", "assert_test.leo");
     let counts = &doc["counts"];
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(2),
-        "expected exactly 2 io_events (one per assert call); counts={counts}"
+        Some(0),
+        "passing assertions must not emit error io_events; counts={counts}"
+    );
+    assert_eq!(
+        counts["steps"].as_u64(),
+        Some(9),
+        "passing assertions should still emit source steps; counts={counts}"
     );
 }
 
@@ -1344,9 +1343,9 @@ fn test_multi_function_test_via_ct_print_full() {
     //   middle: entry-step(v=4), inner_val binding step, m binding step, return-step = 4
     //   inner: entry-step(x=2,y=3 dual), s binding step, bumped binding step, return-step = 4
     //   main return-step = 1
-    // Total step events = 14.
+    // Total step events = 16 (including pre-call steps at call sites).
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(14), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(16), "steps; counts={counts}");
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -1627,22 +1626,10 @@ fn test_hash_builtins_test_via_ct_print_full() {
     assert_eq!(
         io_events,
         vec![
-            (
-                "Read".to_string(),
-                "BHP256::hash_to_field(1u32)".to_string()
-            ),
-            (
-                "Read".to_string(),
-                "Pedersen64::hash_to_field(2u32)".to_string()
-            ),
-            (
-                "Read".to_string(),
-                "Poseidon4::hash_to_field(3u32)".to_string()
-            ),
-            (
-                "Read".to_string(),
-                "Keccak256::hash_to_field(4u32)".to_string()
-            ),
+            ("Read".to_string(), "BHP256(1) -> 1field".to_string()),
+            ("Read".to_string(), "Pedersen64(2) -> 2field".to_string()),
+            ("Read".to_string(), "Poseidon4(3) -> 3field".to_string()),
+            ("Read".to_string(), "Keccak256(4) -> 4field".to_string()),
         ]
     );
 }
@@ -1679,7 +1666,7 @@ fn test_mapping_finalize_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(11), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(14), "steps; counts={counts}");
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -1750,14 +1737,8 @@ fn test_mapping_finalize_test_via_ct_print_full() {
     assert_eq!(
         io_events,
         vec![
-            (
-                "Read".to_string(),
-                "Mapping::get_or_use(balances, receiver, 0u32)".to_string()
-            ),
-            (
-                "Write".to_string(),
-                "Mapping::set(balances, receiver, updated)".to_string()
-            ),
+            ("Read".to_string(), "balances[7] -> 0".to_string()),
+            ("Write".to_string(), "balances[7] = 10".to_string()),
         ]
     );
 }
@@ -1794,7 +1775,7 @@ fn test_record_token_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(18), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(21), "steps; counts={counts}");
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -1988,7 +1969,7 @@ fn test_context_builtins_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(11), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(14), "steps; counts={counts}");
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -2125,10 +2106,7 @@ fn test_context_builtins_test_via_ct_print_full() {
         .collect();
     assert_eq!(
         io_events,
-        vec![(
-            "Write".to_string(),
-            "Mapping::set(last_seen, self.caller, height)".to_string()
-        )]
+        vec![("Write".to_string(), "last_seen[0] = 100".to_string())]
     );
 }
 
@@ -2469,7 +2447,7 @@ fn test_async_finalize_failure_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(10), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(8), "steps; counts={counts}");
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -2620,15 +2598,11 @@ fn test_async_finalize_failure_test_via_ct_print_full() {
             .any(|(n, k, i)| n == "deposited" && k == "Int" && *i == Some(50)),
         "expected deposited=50 (Int) in main frame: {observed:?}"
     );
-    // `finalized` exists in main but with None value (because
-    // finalize_deposit returned NONE_VALUE).
-    let finalized = observed
-        .iter()
-        .find(|(n, _, _)| n == "finalized")
-        .unwrap_or_else(|| panic!("expected finalized binding: {observed:?}"));
-    assert_eq!(
-        finalized.1, "None",
-        "finalized must reflect the aborted return as None; got {finalized:?}"
+    // `finalize_deposit` aborted, so the caller propagates the abort
+    // immediately and never binds `finalized`.
+    assert!(
+        !observed.iter().any(|(n, _, _)| n == "finalized"),
+        "post-abort caller binding `finalized` must NOT appear after finalize_deposit aborts; observed = {observed:?}"
     );
 }
 
@@ -2693,7 +2667,7 @@ fn test_program_imports_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(9), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(10), "steps; counts={counts}");
     // 2 calls: compute (locally) + math_lib.aleo/double (cross-program).
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
@@ -3047,8 +3021,8 @@ fn test_signature_verify_test_via_ct_print_full() {
     // verify_payment's signature line + 1 step for the `ok` binding
     // + 1 step at verify_payment's return line + 3 steps for main's
     // sig/signer/result let-bindings + 1 step at main's return line
-    // = 8 step events.
-    assert_eq!(counts["steps"].as_u64(), Some(8), "steps; counts={counts}");
+    // = 9 step events (including pre-call step at the call site).
+    assert_eq!(counts["steps"].as_u64(), Some(9), "steps; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(1),
@@ -3633,7 +3607,7 @@ fn test_commitment_test_via_ct_print_full() {
     );
 
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(12), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(14), "steps; counts={counts}");
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -3760,18 +3734,12 @@ fn test_commitment_test_via_ct_print_full() {
     assert_eq!(
         io_events,
         vec![
+            ("Read".to_string(), "BHP256(7, 5) -> 12field".to_string()),
             (
                 "Read".to_string(),
-                "BHP256::commit_to_field(secret, randomness)".to_string()
+                "Pedersen64(7, 5) -> 12field".to_string()
             ),
-            (
-                "Read".to_string(),
-                "Pedersen64::commit_to_field(secret, randomness)".to_string()
-            ),
-            (
-                "Read".to_string(),
-                "BHP256::commit_to_field(secret, randomness)".to_string()
-            ),
+            ("Read".to_string(), "BHP256(7, 5) -> 12field".to_string()),
         ]
     );
 

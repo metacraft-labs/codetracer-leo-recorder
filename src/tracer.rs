@@ -748,14 +748,68 @@ impl LeoTracer {
             }
         }
 
-        // Emit step events in source order, interleaving sub-calls
-        // at the binding indices where they were captured.
+        // Emit step events in source order, interleaving sub-calls,
+        // assertions, and IO events at the binding indices where they
+        // were captured.
         let mut sub_idx = 0;
+        let mut assert_idx = 0;
+        let mut io_idx = 0;
         for (binding_idx, binding) in trace.bindings.iter().enumerate() {
-            // First, emit any sub-calls captured AT this binding index
-            // before this binding's step (the sub-call's RHS is part
-            // of this binding's expression -- the call_entry should
-            // appear right before the binding's step in the stream).
+            // Emit any pre-binding standalone IO events (e.g. Mapping::set)
+            // or assertions captured right before this binding.
+            while assert_idx < trace.asserts.len()
+                && trace.asserts[assert_idx].after_binding == binding_idx
+            {
+                let a = &trace.asserts[assert_idx];
+                TraceWriter::register_step(&mut *self.writer, &func_path, Line(a.line as i64));
+                if !a.passed {
+                    let metadata = match a.kind {
+                        AssertKind::Assert => "LeoAssertFailed",
+                        AssertKind::AssertEq => "LeoAssertEqFailed",
+                    };
+                    TraceWriter::register_special_event(
+                        &mut *self.writer,
+                        EventLogKind::Error,
+                        metadata,
+                        &a.text,
+                    );
+                }
+                assert_idx += 1;
+            }
+            while io_idx < trace.io_events.len()
+                && trace.io_events[io_idx].after_binding == binding_idx
+                && trace.io_events[io_idx].line.is_some()
+            {
+                let e = &trace.io_events[io_idx];
+                if let Some(ln) = e.line {
+                    TraceWriter::register_step(&mut *self.writer, &func_path, Line(ln as i64));
+                }
+                let kind = if e.metadata == "LeoFinalizeAbort" {
+                    EventLogKind::Error
+                } else if e.is_write {
+                    EventLogKind::Write
+                } else {
+                    EventLogKind::Read
+                };
+                TraceWriter::register_special_event(&mut *self.writer, kind, e.metadata, &e.text);
+                io_idx += 1;
+            }
+
+            // Emit a pre-call step on this binding's line when its RHS
+            // invokes a callee, so Value Origin's caller-argument resolver
+            // lands on the exact call-site line cleanly.
+            if sub_idx < trace.sub_calls.len()
+                && trace.sub_calls[sub_idx].after_binding == binding_idx
+            {
+                TraceWriter::register_step(
+                    &mut *self.writer,
+                    &func_path,
+                    Line(binding.line as i64),
+                );
+            }
+
+            // Emit any sub-calls captured AT this binding index before
+            // this binding's step.
             while sub_idx < trace.sub_calls.len()
                 && trace.sub_calls[sub_idx].after_binding == binding_idx
             {
@@ -775,10 +829,7 @@ impl LeoTracer {
                 sub_idx += 1;
             }
 
-            // Emit step + variable for this binding.  Use the
-            // function's own source path so cross-program calls
-            // surface step events against the library's source
-            // file rather than the caller's.
+            // Emit step + variable for this binding.
             TraceWriter::register_step(&mut *self.writer, &func_path, Line(binding.line as i64));
             let record = self.value_to_record(&binding.value, struct_type_ids);
             TraceWriter::register_variable_with_full_value(
@@ -786,10 +837,28 @@ impl LeoTracer {
                 &binding.name,
                 record,
             );
+
+            // Emit any inline IO events produced while evaluating this binding
+            // (e.g. BHP256::commit_to_field or Mapping::get_or_use).
+            while io_idx < trace.io_events.len()
+                && trace.io_events[io_idx].after_binding == binding_idx
+                && trace.io_events[io_idx].line.is_none()
+            {
+                let e = &trace.io_events[io_idx];
+                let kind = if e.metadata == "LeoFinalizeAbort" {
+                    EventLogKind::Error
+                } else if e.is_write {
+                    EventLogKind::Write
+                } else {
+                    EventLogKind::Read
+                };
+                TraceWriter::register_special_event(&mut *self.writer, kind, e.metadata, &e.text);
+                io_idx += 1;
+            }
         }
 
-        // Emit trailing sub-calls (captured "after the last binding"
-        // -- e.g. when the return expression itself is a call).
+        // Emit trailing sub-calls, assertions, and IO events captured after
+        // the last binding.
         while sub_idx < trace.sub_calls.len() {
             let sub = &trace.sub_calls[sub_idx];
             if let Some(callee_fn) = prog.by_name.get(&sub.callee) {
@@ -807,33 +876,29 @@ impl LeoTracer {
             sub_idx += 1;
         }
 
-        // Emit io_events for any assertions executed inside this
-        // function.  Reachability is implicit -- we only reach this
-        // function because main's call graph leads here.
-        for a in &trace.asserts {
-            let metadata = match a.kind {
-                AssertKind::Assert => "LeoAssert",
-                AssertKind::AssertEq => "LeoAssertEq",
-            };
-            TraceWriter::register_special_event(
-                &mut *self.writer,
-                EventLogKind::Error,
-                metadata,
-                &a.text,
-            );
+        while assert_idx < trace.asserts.len() {
+            let a = &trace.asserts[assert_idx];
+            TraceWriter::register_step(&mut *self.writer, &func_path, Line(a.line as i64));
+            if !a.passed {
+                let metadata = match a.kind {
+                    AssertKind::Assert => "LeoAssertFailed",
+                    AssertKind::AssertEq => "LeoAssertEqFailed",
+                };
+                TraceWriter::register_special_event(
+                    &mut *self.writer,
+                    EventLogKind::Error,
+                    metadata,
+                    &a.text,
+                );
+            }
+            assert_idx += 1;
         }
 
-        // Emit io_events for hash-builtin calls and finalize-scope
-        // mapping ops surfaced by the structured evaluator.  Reads
-        // (`Mapping::get*`, hash-builtin evaluations) carry
-        // EventLogKind::Read; writes (`Mapping::set/remove`)
-        // carry EventLogKind::Write; aborts (`LeoFinalizeAbort`,
-        // `LeoOverflow` -- though the latter is non-fatal) carry
-        // EventLogKind::Error so downstream tooling can
-        // distinguish chain-failing events from successful state
-        // I/O.  Each event's `text` field round-trips the verbatim
-        // source-level expression.
-        for e in &trace.io_events {
+        while io_idx < trace.io_events.len() {
+            let e = &trace.io_events[io_idx];
+            if let Some(ln) = e.line {
+                TraceWriter::register_step(&mut *self.writer, &func_path, Line(ln as i64));
+            }
             let kind = if e.metadata == "LeoFinalizeAbort" {
                 EventLogKind::Error
             } else if e.is_write {
@@ -842,12 +907,15 @@ impl LeoTracer {
                 EventLogKind::Read
             };
             TraceWriter::register_special_event(&mut *self.writer, kind, e.metadata, &e.text);
+            io_idx += 1;
         }
 
-        // Emit the return-statement step (so the line of the `return`
-        // shows up in the trace, matching the legacy AVM emit shape).
-        let return_line = find_return_line_in_body(&func.body).unwrap_or(func.body_end_line);
-        TraceWriter::register_step(&mut *self.writer, &func_path, Line(return_line as i64));
+        // Emit the return-statement step unless execution aborted early
+        // (e.g. failed assertion or finalize abort).
+        if !trace.aborted {
+            let return_line = find_return_line_in_body(&func.body).unwrap_or(func.body_end_line);
+            TraceWriter::register_step(&mut *self.writer, &func_path, Line(return_line as i64));
+        }
 
         if !is_entry_point {
             let record = self.value_to_record(&trace.return_value, struct_type_ids);
@@ -3762,6 +3830,8 @@ struct EmittedAssert {
     kind: AssertKind,
     text: String,
     line: u32,
+    after_binding: usize,
+    passed: bool,
 }
 
 /// An IO-shaped event surfaced by the structured evaluator.  Used
@@ -3783,6 +3853,11 @@ struct EmittedIoEvent {
     /// Verbatim source-level expression text (e.g.
     /// `"Mapping::set(balances, receiver, updated)"`).
     text: String,
+    /// Binding index where this IO event occurred.
+    after_binding: usize,
+    /// Source line when produced by a standalone expression statement
+    /// (e.g. `Mapping::set(...)`).
+    line: Option<u32>,
 }
 
 /// Execute a Leo function with a given `(formal-name, value)` argument
@@ -3812,22 +3887,12 @@ fn execute_leo_function(prog: &LeoProgram, func: &LeoFunc, args: &[(String, Valu
         &mut aborted,
     );
 
-    // Post-execution sync: for each Let binding, replace its value
-    // with the final env value so any post-loop / post-assign updates
-    // surface.  Immutable bindings are unaffected (the value was
-    // already final).
-    for b in bindings.iter_mut() {
-        if let Some(final_v) = env.get(&b.name) {
-            b.value = final_v.clone();
-        }
-    }
+    // Per-iteration / per-assignment values are already preserved in
+    // `bindings` in execution order (no destructive post-exec overwrite).
 
-    // If the function aborted (e.g. `Mapping::get` on a non-existent
-    // key in a finalize block), the return value is forced to
-    // `Unknown` so the emit pass writes `NONE_VALUE` -- the
-    // CloseFrame on the wire then surfaces as a failed-frame
-    // CallRecord with no return payload, matching the on-chain
-    // finalize-abort semantics.
+    // If the function aborted (e.g. failed assert or `Mapping::get`
+    // on a non-existent key in a finalize block), force return_value to
+    // `Unknown` so CloseFrame surfaces as a failed-frame CallRecord.
     if aborted {
         return_value = Value::Unknown;
     }
@@ -3867,13 +3932,20 @@ fn execute_block(
                 ..
             } => {
                 let io_count_before = io_events.len();
-                let value = eval_expr(prog, env, expr, sub_calls, io_events, bindings.len());
-                // Detect a finalize abort surfaced by the evaluator
-                // (e.g. `Mapping::get` on a non-existent key).  We
-                // still push the binding so the abort site is
-                // attributed to the correct source line, but mark
-                // `aborted` so subsequent statements are skipped and
-                // the call's return value is forced to Unknown.
+                let sub_count_before = sub_calls.len();
+                let binding_idx = bindings.len();
+                let value = eval_expr(prog, env, expr, sub_calls, io_events, binding_idx);
+                for e in &mut io_events[io_count_before..] {
+                    e.after_binding = binding_idx;
+                    e.line = None;
+                }
+                let sub_aborted = sub_calls[sub_count_before..]
+                    .iter()
+                    .any(|sc| sc.trace.aborted);
+                if sub_aborted {
+                    *aborted = true;
+                    return;
+                }
                 let abort_emitted = io_events[io_count_before..]
                     .iter()
                     .any(|e| e.metadata == "LeoFinalizeAbort");
@@ -3889,22 +3961,104 @@ fn execute_block(
                     return;
                 }
             }
-            Stmt::Assign { target, expr, .. } => {
-                // Update env in place; do NOT push a fresh emitted
-                // binding.  The `Let` that introduced this name already
-                // pushed its own EmittedBinding; the binding's value
-                // is updated post-execution from the final env so the
-                // step event surfaces the post-loop / post-assign
-                // value rather than the initial one.
-                let value = eval_expr(prog, env, expr, sub_calls, io_events, bindings.len());
-                env.insert(target.clone(), value);
+            Stmt::Assign { target, expr, line } => {
+                let io_count_before = io_events.len();
+                let sub_count_before = sub_calls.len();
+                let binding_idx = bindings.len();
+                let value = eval_expr(prog, env, expr, sub_calls, io_events, binding_idx);
+                for e in &mut io_events[io_count_before..] {
+                    e.after_binding = binding_idx;
+                    e.line = None;
+                }
+                let sub_aborted = sub_calls[sub_count_before..]
+                    .iter()
+                    .any(|sc| sc.trace.aborted);
+                if sub_aborted {
+                    *aborted = true;
+                    return;
+                }
+                let type_name = match &value {
+                    Value::Int(_, t) => t.clone(),
+                    Value::Bool(_) => "bool".to_string(),
+                    Value::Struct { name: s, .. } => s.clone(),
+                    Value::Str(_, t) => t.clone(),
+                    _ => "u64".to_string(),
+                };
+                env.insert(target.clone(), value.clone());
+                bindings.push(EmittedBinding {
+                    name: target.clone(),
+                    type_name,
+                    line: *line,
+                    value,
+                });
             }
             Stmt::Assert { kind, text, line } => {
+                let binding_idx = bindings.len();
+                let (passed, detail) = match kind {
+                    AssertKind::AssertEq => {
+                        let inner = text
+                            .strip_prefix("assert_eq(")
+                            .and_then(|s| s.strip_suffix(')'))
+                            .unwrap_or("");
+                        let parts = split_top_level_commas(inner);
+                        if parts.len() == 2 {
+                            let lv = eval_expr(
+                                prog,
+                                env,
+                                parts[0].trim(),
+                                sub_calls,
+                                io_events,
+                                binding_idx,
+                            );
+                            let rv = eval_expr(
+                                prog,
+                                env,
+                                parts[1].trim(),
+                                sub_calls,
+                                io_events,
+                                binding_idx,
+                            );
+                            let ok = match (&lv, &rv) {
+                                (Value::Bool(a), Value::Bool(b)) => a == b,
+                                _ => lv.as_int() == rv.as_int(),
+                            };
+                            let msg = if ok {
+                                text.clone()
+                            } else {
+                                format!("assert_eq FAILED: {} != {}", lv.as_int(), rv.as_int())
+                            };
+                            (ok, msg)
+                        } else {
+                            (true, text.clone())
+                        }
+                    }
+                    AssertKind::Assert => {
+                        let inner = text
+                            .strip_prefix("assert(")
+                            .and_then(|s| s.strip_suffix(')'))
+                            .unwrap_or("");
+                        let cv =
+                            eval_expr(prog, env, inner.trim(), sub_calls, io_events, binding_idx);
+                        let ok = value_truthy(&cv);
+                        let msg = if ok {
+                            text.clone()
+                        } else {
+                            format!("{} FAILED", text)
+                        };
+                        (ok, msg)
+                    }
+                };
                 asserts.push(EmittedAssert {
                     kind: *kind,
-                    text: text.clone(),
+                    text: detail,
                     line: *line,
+                    after_binding: binding_idx,
+                    passed,
                 });
+                if !passed {
+                    *aborted = true;
+                    return;
+                }
             }
             Stmt::For {
                 var,
@@ -3912,13 +4066,20 @@ fn execute_block(
                 lo,
                 hi,
                 body,
-                ..
+                line,
             } => {
                 for i in *lo..*hi {
                     if *aborted {
                         return;
                     }
-                    env.insert(var.clone(), Value::Int(i, type_name.clone()));
+                    let iv = Value::Int(i, type_name.clone());
+                    env.insert(var.clone(), iv.clone());
+                    bindings.push(EmittedBinding {
+                        name: var.clone(),
+                        type_name: type_name.clone(),
+                        line: *line,
+                        value: iv,
+                    });
                     execute_block(
                         prog,
                         body,
@@ -3933,18 +4094,26 @@ fn execute_block(
                 }
             }
             Stmt::Return { expr, .. } => {
+                let sub_count_before = sub_calls.len();
                 let value = eval_expr(prog, env, expr, sub_calls, io_events, bindings.len());
+                if sub_calls[sub_count_before..]
+                    .iter()
+                    .any(|sc| sc.trace.aborted)
+                {
+                    *aborted = true;
+                    return;
+                }
                 *return_value = value;
                 return;
             }
-            Stmt::ExprStmt { text, .. } => {
-                // Bare expression statements that ARE recognised as
-                // builtin call shapes (Mapping::set, hash builtins,
-                // etc.) need to be evaluated for their side
-                // effects.  Plain unrecognised expression statements
-                // are no-ops as before.
+            Stmt::ExprStmt { text, line } => {
                 let io_count_before = io_events.len();
-                let _ = eval_expr(prog, env, text, sub_calls, io_events, bindings.len());
+                let binding_idx = bindings.len();
+                let _ = eval_expr(prog, env, text, sub_calls, io_events, binding_idx);
+                for e in &mut io_events[io_count_before..] {
+                    e.after_binding = binding_idx;
+                    e.line = Some(*line);
+                }
                 let abort_emitted = io_events[io_count_before..]
                     .iter()
                     .any(|e| e.metadata == "LeoFinalizeAbort");
@@ -4101,84 +4270,86 @@ fn eval_expr(
         }
     }
 
-    // Top-level `+` / `-` (left-associative; scan right-to-left).
-    // Default arithmetic is *checked* in Leo: a true-mathematical
-    // result outside the representable range of the operand type
-    // surfaces as a `LeoOverflow` io_event (parallel to
-    // `LeoAssert` from M10).  The wrapping result is still bound
-    // so downstream arithmetic stays well-defined and the trace
-    // round-trips cleanly through ct-print.
-    for op_char in &['+', '-'] {
-        if let Some(pos) = find_top_level_operator_excluding_unary(expr, *op_char) {
-            let left = expr[..pos].trim();
-            let right = expr[pos + 1..].trim();
-            if !left.is_empty() && !right.is_empty() {
-                let lv = eval_expr(prog, env, left, sub_calls, io_events, after_binding);
-                let rv = eval_expr(prog, env, right, sub_calls, io_events, after_binding);
-                let li = lv.as_int();
-                let ri = rv.as_int();
-                let t = match (&lv, &rv) {
-                    (Value::Int(_, t), _) | (_, Value::Int(_, t)) => t.clone(),
-                    _ => "u32".to_string(),
-                };
-                if detect_checked_overflow(li, ri, *op_char, &t) {
-                    io_events.push(EmittedIoEvent {
-                        is_write: false,
-                        metadata: "LeoOverflow",
-                        text: expr.to_string(),
-                    });
-                }
-                let r = if *op_char == '+' {
-                    wrapping_add_in_type(li, ri, &t)
-                } else {
-                    wrapping_sub_in_type(li, ri, &t)
-                };
-                return Value::Int(r, t);
+    // Top-level `+` / `-` (left-associative; rightmost of either `+` or `-` wins).
+    let best_add_sub = ['+', '-']
+        .iter()
+        .filter_map(|&op| find_top_level_operator_excluding_unary(expr, op).map(|pos| (pos, op)))
+        .max_by_key(|&(pos, _)| pos);
+    if let Some((pos, op_char)) = best_add_sub {
+        let left = expr[..pos].trim();
+        let right = expr[pos + 1..].trim();
+        if !left.is_empty() && !right.is_empty() {
+            let lv = eval_expr(prog, env, left, sub_calls, io_events, after_binding);
+            let rv = eval_expr(prog, env, right, sub_calls, io_events, after_binding);
+            let li = lv.as_int();
+            let ri = rv.as_int();
+            let t = match (&lv, &rv) {
+                (Value::Int(_, t), _) | (_, Value::Int(_, t)) => t.clone(),
+                _ => "u32".to_string(),
+            };
+            if detect_checked_overflow(li, ri, op_char, &t) {
+                io_events.push(EmittedIoEvent {
+                    is_write: false,
+                    metadata: "LeoOverflow",
+                    text: expr.to_string(),
+                    after_binding,
+                    line: None,
+                });
             }
+            let r = if op_char == '+' {
+                wrapping_add_in_type(li, ri, &t)
+            } else {
+                wrapping_sub_in_type(li, ri, &t)
+            };
+            return Value::Int(r, t);
         }
     }
 
-    // Top-level `*` / `/` / `%`.
-    for op_char in &['*', '/', '%'] {
-        if let Some(pos) = find_top_level_operator_excluding_unary(expr, *op_char) {
-            let left = expr[..pos].trim();
-            let right = expr[pos + 1..].trim();
-            if !left.is_empty() && !right.is_empty() {
-                let lv = eval_expr(prog, env, left, sub_calls, io_events, after_binding);
-                let rv = eval_expr(prog, env, right, sub_calls, io_events, after_binding);
-                let li = lv.as_int();
-                let ri = rv.as_int();
-                let t = match (&lv, &rv) {
-                    (Value::Int(_, t), _) | (_, Value::Int(_, t)) => t.clone(),
-                    _ => "u32".to_string(),
-                };
-                if *op_char == '*' && detect_checked_overflow(li, ri, '*', &t) {
-                    io_events.push(EmittedIoEvent {
-                        is_write: false,
-                        metadata: "LeoOverflow",
-                        text: expr.to_string(),
-                    });
-                }
-                let r = match *op_char {
-                    '*' => wrapping_mul_in_type(li, ri, &t),
-                    '/' => {
-                        if ri == 0 {
-                            0
-                        } else {
-                            li / ri
-                        }
-                    }
-                    '%' => {
-                        if ri == 0 {
-                            0
-                        } else {
-                            li % ri
-                        }
-                    }
-                    _ => 0,
-                };
-                return Value::Int(r, t);
+    // Top-level `*` / `/` / `%` (left-associative; rightmost wins).
+    let best_mul_div = ['*', '/', '%']
+        .iter()
+        .filter_map(|&op| find_top_level_operator_excluding_unary(expr, op).map(|pos| (pos, op)))
+        .max_by_key(|&(pos, _)| pos);
+    if let Some((pos, op_char)) = best_mul_div {
+        let left = expr[..pos].trim();
+        let right = expr[pos + 1..].trim();
+        if !left.is_empty() && !right.is_empty() {
+            let lv = eval_expr(prog, env, left, sub_calls, io_events, after_binding);
+            let rv = eval_expr(prog, env, right, sub_calls, io_events, after_binding);
+            let li = lv.as_int();
+            let ri = rv.as_int();
+            let t = match (&lv, &rv) {
+                (Value::Int(_, t), _) | (_, Value::Int(_, t)) => t.clone(),
+                _ => "u32".to_string(),
+            };
+            if op_char == '*' && detect_checked_overflow(li, ri, '*', &t) {
+                io_events.push(EmittedIoEvent {
+                    is_write: false,
+                    metadata: "LeoOverflow",
+                    text: expr.to_string(),
+                    after_binding,
+                    line: None,
+                });
             }
+            let r = match op_char {
+                '*' => wrapping_mul_in_type(li, ri, &t),
+                '/' => {
+                    if ri == 0 {
+                        0
+                    } else {
+                        li / ri
+                    }
+                }
+                '%' => {
+                    if ri == 0 {
+                        0
+                    } else {
+                        li % ri
+                    }
+                }
+                _ => 0,
+            };
+            return Value::Int(r, t);
         }
     }
 
@@ -4577,26 +4748,45 @@ fn eval_builtin_method(
                     is_write: false,
                     metadata: "LeoFinalizeAbort",
                     text: expr_text.to_string(),
+                    after_binding: 0,
+                    line: None,
                 });
                 return Value::Unknown;
             }
             "get_or_use" => {
+                let default = args.get(2).cloned().unwrap_or(Value::Unknown);
+                let map_name = expr_text
+                    .split('(')
+                    .nth(1)
+                    .and_then(|s| s.split(',').next())
+                    .map(|s| s.trim())
+                    .unwrap_or("mapping");
+                let key_val = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                let def_val = default.as_int();
                 io_events.push(EmittedIoEvent {
                     is_write: false,
                     metadata: "LeoMappingGetOrUse",
-                    text: expr_text.to_string(),
+                    text: format!("{map_name}[{key_val}] -> {def_val}"),
+                    after_binding: 0,
+                    line: None,
                 });
-                // The third arg is the default; surface it so
-                // arithmetic that depends on the get-or-use result
-                // matches the real-chain "no prior key" path.
-                let default = args.get(2).cloned().unwrap_or(Value::Unknown);
                 return default;
             }
             "set" => {
+                let map_name = expr_text
+                    .split('(')
+                    .nth(1)
+                    .and_then(|s| s.split(',').next())
+                    .map(|s| s.trim())
+                    .unwrap_or("mapping");
+                let key_val = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                let val = args.get(2).map(|v| v.as_int()).unwrap_or(0);
                 io_events.push(EmittedIoEvent {
                     is_write: true,
                     metadata: "LeoMappingSet",
-                    text: expr_text.to_string(),
+                    text: format!("{map_name}[{key_val}] = {val}"),
+                    after_binding: 0,
+                    line: None,
                 });
                 return Value::Unknown;
             }
@@ -4605,6 +4795,8 @@ fn eval_builtin_method(
                     is_write: true,
                     metadata: "LeoMappingRemove",
                     text: expr_text.to_string(),
+                    after_binding: 0,
+                    line: None,
                 });
                 return Value::Unknown;
             }
@@ -4613,6 +4805,8 @@ fn eval_builtin_method(
                     is_write: false,
                     metadata: "LeoMappingContains",
                     text: expr_text.to_string(),
+                    after_binding: 0,
+                    line: None,
                 });
                 return Value::Bool(false);
             }
@@ -4664,10 +4858,13 @@ fn eval_builtin_method(
                 "SHA3" => "LeoSha3Hash",
                 _ => "LeoHash",
             };
+            let arg_vals: Vec<String> = args.iter().map(|a| a.as_int().to_string()).collect();
             io_events.push(EmittedIoEvent {
                 is_write: false,
                 metadata,
-                text: expr_text.to_string(),
+                text: format!("{family}({}) -> {sum}{out_type}", arg_vals.join(", ")),
+                after_binding: 0,
+                line: None,
             });
             return Value::Int(sum, out_type);
         }
@@ -4679,6 +4876,8 @@ fn eval_builtin_method(
         is_write: false,
         metadata: "LeoUnknownBuiltin",
         text: expr_text.to_string(),
+        after_binding: 0,
+        line: None,
     });
     Value::Unknown
 }
@@ -4717,6 +4916,8 @@ fn eval_instance_method(
                     is_write: false,
                     metadata: "LeoSignatureVerify",
                     text: expr_text.to_string(),
+                    after_binding: 0,
+                    line: None,
                 });
                 return Value::Bool(true);
             }
@@ -5856,5 +6057,109 @@ finalize transfer:
             finalize.instructions[2],
             AleoInstruction::MappingSet { .. }
         ));
+    }
+
+    #[test]
+    fn test_same_precedence_left_associative_arithmetic() {
+        let source = r#"program arith.aleo {
+    transition calc() -> u32 {
+        let a: u32 = 10u32 - 3u32 + 2u32;
+        let b: u32 = 20u32 / 4u32 * 2u32;
+        let c: u32 = a + b;
+        return c;
+    }
+}"#;
+        let prog = parse_leo_program(source);
+        let func = prog.by_name.get("calc").expect("calc func");
+        let trace = execute_leo_function(&prog, func, &[]);
+        assert!(!trace.aborted);
+        assert_eq!(trace.bindings[0].value.as_int(), 9);
+        assert_eq!(trace.bindings[1].value.as_int(), 10);
+        assert_eq!(trace.return_value.as_int(), 19);
+    }
+
+    #[test]
+    fn test_failed_assert_eq_halts_execution_and_skips_trailing_bindings() {
+        let source = r#"program guard.aleo {
+    transition check() -> u32 {
+        let x: u32 = 4u32;
+        assert_eq(x, 9u32);
+        let unreachable_val: u32 = 99u32;
+        return unreachable_val;
+    }
+}"#;
+        let prog = parse_leo_program(source);
+        let func = prog.by_name.get("check").expect("check func");
+        let trace = execute_leo_function(&prog, func, &[]);
+        assert!(trace.aborted, "failed assert_eq must abort execution");
+        assert_eq!(trace.bindings.len(), 1, "post-abort binding must not run");
+        assert_eq!(trace.asserts.len(), 1);
+        assert!(!trace.asserts[0].passed);
+        assert_eq!(trace.asserts[0].after_binding, 1);
+        assert!(trace.asserts[0].text.contains("4 != 9"));
+    }
+
+    #[test]
+    fn test_for_loop_preserves_per_iteration_bindings_without_overwrite() {
+        let source = r#"program loop_test.aleo {
+    transition sum() -> u32 {
+        let acc: u32 = 10u32;
+        for i: u32 in 0u32..3u32 {
+            acc = acc + i;
+        }
+        return acc;
+    }
+}"#;
+        let prog = parse_leo_program(source);
+        let func = prog.by_name.get("sum").expect("sum func");
+        let trace = execute_leo_function(&prog, func, &[]);
+        assert!(!trace.aborted);
+        let seq: Vec<(&str, i64)> = trace
+            .bindings
+            .iter()
+            .map(|b| (b.name.as_str(), b.value.as_int()))
+            .collect();
+        assert_eq!(
+            seq,
+            vec![
+                ("acc", 10),
+                ("i", 0),
+                ("acc", 10),
+                ("i", 1),
+                ("acc", 11),
+                ("i", 2),
+                ("acc", 13),
+            ]
+        );
+        assert_eq!(trace.return_value.as_int(), 13);
+    }
+
+    #[test]
+    fn test_interleaved_io_events_track_binding_index_and_standalone_line() {
+        let source = r#"program map_io.aleo {
+    mapping vault: u32 => u32;
+    async function settle(k: u32, delta: u32) -> u32 {
+        let cur: u32 = Mapping::get_or_use(vault, k, 5u32);
+        let next: u32 = cur + delta;
+        Mapping::set(vault, k, next);
+        return next;
+    }
+}"#;
+        let prog = parse_leo_program(source);
+        let func = prog.by_name.get("settle").expect("settle func");
+        let args = vec![
+            ("k".to_string(), Value::Int(7, "u32".to_string())),
+            ("delta".to_string(), Value::Int(3, "u32".to_string())),
+        ];
+        let trace = execute_leo_function(&prog, func, &args);
+        assert_eq!(trace.io_events.len(), 2);
+        assert_eq!(trace.io_events[0].metadata, "LeoMappingGetOrUse");
+        assert_eq!(trace.io_events[0].text, "vault[7] -> 5");
+        assert_eq!(trace.io_events[0].after_binding, 0);
+        assert_eq!(trace.io_events[0].line, None);
+        assert_eq!(trace.io_events[1].metadata, "LeoMappingSet");
+        assert_eq!(trace.io_events[1].text, "vault[7] = 8");
+        assert_eq!(trace.io_events[1].after_binding, 2);
+        assert!(trace.io_events[1].line.is_some());
     }
 }
