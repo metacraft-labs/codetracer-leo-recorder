@@ -3795,9 +3795,9 @@ fn test_commitment_test_via_ct_print_full() {
 ///      io_event; `passing` then reaches `output` and returns 6.
 ///   4. A failing `assert.eq` records a step on its line and exactly
 ///      one `Error` io_event with metadata `AleoAssertEq`, attributed
-///      to that step.  The function halts there: the `output` line
-///      gets no step and the frame closes without a return value
-///      (`Void`).
+///      to that step.  The function halts there: the `add` and
+///      `output` lines after it get no step and the frame closes
+///      without a return value (`Void`).
 #[test]
 fn test_aleo_branch_ternary_test_passing_no_event_failing_event() {
     let (doc, source_path) = record_and_dump_full(
@@ -3824,8 +3824,8 @@ fn test_aleo_branch_ternary_test_passing_no_event_failing_event() {
     // 1 absolute top-level step
     // + passing: entry, is.eq, ternary, assert.eq, output = 5
     // + failing: entry, is.eq, ternary, assert.eq          = 4
-    // (the failing function halts at its assertion, so its `output`
-    // line gets no step).
+    // (the failing function halts at its assertion, so the `add` and
+    // `output` lines after it get no step).
     assert_eq!(counts["steps"].as_u64(), Some(10), "steps; counts={counts}");
     // Only the failing assertion records an io_event.
     assert_eq!(
@@ -3854,12 +3854,13 @@ fn test_aleo_branch_ternary_test_passing_no_event_failing_event() {
             .map(|e| e["line"].as_i64().expect("step line"))
             .collect()
     };
-    // passing: signature (29), is.eq (32), ternary (33),
-    // assert.eq (34), output (35).
-    assert_eq!(step_lines("passing"), vec![29, 32, 33, 34, 35]);
-    // failing: signature (37), is.eq (40), ternary (41),
-    // assert.eq (42).  No step on the unreached output (43).
-    assert_eq!(step_lines("failing"), vec![37, 40, 41, 42]);
+    // passing: signature (30), is.eq (33), ternary (34),
+    // assert.eq (35), output (36).
+    assert_eq!(step_lines("passing"), vec![30, 33, 34, 35, 36]);
+    // failing: signature (38), is.eq (41), ternary (42),
+    // assert.eq (43).  No step on the unreached add (44) or
+    // output (45).
+    assert_eq!(step_lines("failing"), vec![38, 41, 42, 43]);
 
     // ----- Step variables: (function, name, kind, payload, type_id) --
     // Bools decode with `b`, Ints with `i`; the payload column
@@ -3929,7 +3930,7 @@ fn test_aleo_branch_ternary_test_passing_no_event_failing_event() {
             v("passing", "r3", "Int", "6", u32_id),
             v("passing", "r3", "Int", "6", u32_id),
             // failing: inputs, r2 = is.eq 5 5, r3 = ternary true 5 6.
-            // Nothing after the failed assertion.
+            // Nothing after the failed assertion: no r4.
             v("failing", "r0", "Int", "5", u32_id),
             v("failing", "r1", "Int", "6", u32_id),
             v("failing", "r0", "Int", "5", u32_id),
@@ -3954,11 +3955,11 @@ fn test_aleo_branch_ternary_test_passing_no_event_failing_event() {
         Some("assert.eq r0 r1"),
         "io event: {io}"
     );
-    // Attributed to the failing assertion's step (failing, line 42),
-    // not to the passing assertion's step (passing, line 34).
+    // Attributed to the failing assertion's step (failing, line 43),
+    // not to the passing assertion's step (passing, line 35).
     let failing_assert_step = events
         .iter()
-        .find(|e| e["kind"] == "step" && e["function"] == "failing" && e["line"] == 42)
+        .find(|e| e["kind"] == "step" && e["function"] == "failing" && e["line"] == 43)
         .expect("step on the failing assert.eq line");
     assert_eq!(
         io["step_id"].as_u64(),

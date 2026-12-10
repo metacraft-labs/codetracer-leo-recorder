@@ -18,12 +18,13 @@
 //
 // `failing` takes the ternary's true arm and then asserts on two
 // different inputs.  A failed `assert.eq` halts the function: it
-// records one Error io_event, the `output` line is never reached
-// and the frame closes without a return value:
+// records one Error io_event, the `add` and `output` lines after it
+// are never reached and the frame closes without a return value:
 //   r2 = is.eq r0 r0        = true
 //   r3 = ternary r2 r0 r1   = 5      (true arm: r0)
 //   assert.eq r0 r1         fails    (5 != 6)
-//   output r3               not reached
+//   r4 = add r3 r1          not reached
+//   output r4               not reached
 program branch_ternary_aleo.aleo;
 
 function passing:
@@ -40,4 +41,5 @@ function failing:
     is.eq r0 r0 into r2;
     ternary r2 r0 r1 into r3;
     assert.eq r0 r1;
-    output r3 as u32.private;
+    add r3 r1 into r4;
+    output r4 as u32.private;
