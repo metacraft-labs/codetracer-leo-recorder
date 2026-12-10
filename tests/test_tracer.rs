@@ -3999,3 +3999,299 @@ fn test_aleo_branch_ternary_test_passing_no_event_failing_event() {
     assert_eq!(name, "<toplevel>");
     assert_eq!(rv["kind"].as_str(), Some("Void"));
 }
+
+// ---------------------------------------------------------------------------
+// Parser and evaluator edge cases
+// ---------------------------------------------------------------------------
+
+/// Every step-variable value recorded under `name`, in emission order.
+/// Unlike `observed_int_vars` this tolerates non-Int variables elsewhere
+/// in the trace (arrays, structs, NONE).
+fn named_var_values(doc: &serde_json::Value, name: &str) -> Vec<serde_json::Value> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .filter_map(|e| e["vars"].as_array())
+        .flatten()
+        .filter(|v| v["varname"] == name)
+        .map(|v| v["value"].clone())
+        .collect()
+}
+
+/// `(io_kind, text)` of every io event, in emission order.
+fn observed_io_events(doc: &serde_json::Value) -> Vec<(String, String)> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .map(|e| {
+            (
+                e["io_kind"].as_str().unwrap_or("").to_string(),
+                e["text"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn test_aleo_div_test_integer_division() {
+    let (doc, _src) =
+        record_and_dump_full("test_aleo_div_test_integer_division", "aleo_div_test.aleo");
+    let r1: Vec<i64> = observed_int_vars(&doc)
+        .into_iter()
+        .filter(|(n, _)| n == "r1")
+        .map(|(_, v)| v)
+        .collect();
+    // div step + output step; mutant yields [0, 0].
+    assert_eq!(r1, vec![2, 2]);
+}
+
+#[test]
+fn test_struct_comment_test_registers_no_bogus_field_type() {
+    let (doc, _src) = record_and_dump_full(
+        "test_struct_comment_test_registers_no_bogus_field_type",
+        "struct_comment_test.leo",
+    );
+    let types: Vec<&str> = doc["types"]
+        .as_array()
+        .expect("types")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(types.contains(&"Range"), "{types:?}");
+    assert!(
+        !types.iter().any(|t| t.contains("*/")),
+        "bogus field type registered: {types:?}"
+    );
+    assert_eq!(observed_int_vars(&doc), vec![("w".to_string(), 8)]);
+}
+
+#[test]
+fn test_oneliner_fn_test_does_not_swallow_main() {
+    let (doc, _src) = record_and_dump_full(
+        "test_oneliner_fn_test_does_not_swallow_main",
+        "oneliner_fn_test.leo",
+    );
+    assert_eq!(observed_int_vars(&doc), vec![("a".to_string(), 7)]);
+}
+
+#[test]
+fn test_indexed_call_arg_test_splits_args_after_index() {
+    let (doc, _src) = record_and_dump_full(
+        "test_indexed_call_arg_test_splits_args_after_index",
+        "indexed_call_arg_test.leo",
+    );
+    let mut ints: Vec<(String, i64)> = Vec::new();
+    for ev in doc["events"].as_array().expect("events") {
+        if ev["kind"] != "step" {
+            continue;
+        }
+        for v in ev["vars"].as_array().cloned().unwrap_or_default() {
+            if v["value"]["kind"] == "Int" {
+                ints.push((
+                    v["varname"].as_str().unwrap().to_string(),
+                    v["value"]["i"].as_i64().unwrap(),
+                ));
+            }
+        }
+    }
+    for want in [("a", 20), ("b", 5), ("r", 25), ("s", 25)] {
+        assert!(
+            ints.contains(&(want.0.to_string(), want.1)),
+            "missing {want:?} in {ints:?}"
+        );
+    }
+}
+
+#[test]
+fn test_loop_tail_test_post_loop_statement_runs_once() {
+    let (doc, _src) = record_and_dump_full(
+        "test_loop_tail_test_post_loop_statement_runs_once",
+        "loop_tail_test.leo",
+    );
+    assert_eq!(
+        observed_var_sequence(&doc),
+        vec![
+            ("acc".to_string(), 10),
+            ("i".to_string(), 0),
+            ("acc".to_string(), 10),
+            ("i".to_string(), 1),
+            ("acc".to_string(), 11),
+            ("doubled".to_string(), 22),
+        ]
+    );
+}
+
+#[test]
+fn test_if_in_for_with_shared_closing_line_records() {
+    let (doc, source_path) = record_and_dump_full(
+        "test_if_in_for_with_shared_closing_line_records",
+        "if_in_for_shared_close_test.leo",
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    // The loop variable is recorded once per iteration.  (acc is not
+    // pinned: statement-level `if` bodies are not executed today, see
+    // BUG note below.)
+    let iters: Vec<i64> = observed_int_vars(&doc)
+        .into_iter()
+        .filter(|(n, _)| n == "i")
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(iters, vec![0, 1]);
+}
+
+#[test]
+fn test_multiline_let_joins_continuation_line() {
+    let (doc, source_path) = record_and_dump_full(
+        "test_multiline_let_joins_continuation_line",
+        "multiline_let_test.leo",
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_eq!(
+        observed_int_vars(&doc),
+        vec![("a".to_string(), 3), ("b".to_string(), 7)]
+    );
+    assert!(observed_io_events(&doc).is_empty());
+}
+
+#[test]
+fn test_method_on_associated_constant_is_not_a_builtin_call() {
+    let (doc, source_path) = record_and_dump_full(
+        "test_method_on_associated_constant_is_not_a_builtin_call",
+        "group_const_method_test.leo",
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    let counts = &doc["counts"];
+    assert_eq!(
+        counts["io_events"].as_u64(),
+        Some(0),
+        "io_events; counts={counts}"
+    );
+    assert!(
+        observed_io_events(&doc).is_empty(),
+        "no builtin io_event expected; got {:?}",
+        observed_io_events(&doc)
+    );
+}
+
+#[test]
+fn test_qualified_call_to_underscored_function() {
+    let (doc, source_path) = record_and_dump_full(
+        "test_qualified_call_to_underscored_function",
+        "program_imports_underscore_test.leo",
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec![
+            "<toplevel>".to_string(),
+            "compute".to_string(),
+            "util_lib.aleo/add_one".to_string(),
+        ]
+    );
+    assert_eq!(
+        observed_int_vars(&doc),
+        vec![
+            // add_one's formal surfaces twice: function-entry step and
+            // body-binding step (as in `program_imports_test`).
+            ("x".to_string(), 3),
+            ("x".to_string(), 3),
+            ("bumped".to_string(), 4),
+            ("inner".to_string(), 4),
+        ]
+    );
+}
+
+#[test]
+fn test_bare_hash_method_uses_hash_stub() {
+    let (doc, source_path) = record_and_dump_full(
+        "test_bare_hash_method_uses_hash_stub",
+        "hash_bare_method_test.leo",
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_eq!(
+        observed_io_events(&doc),
+        vec![("Read".to_string(), "BHP256(5) -> 5field".to_string())]
+    );
+    assert_eq!(observed_int_vars(&doc), vec![("h".to_string(), 5)]);
+}
+
+#[test]
+fn test_u16_wrapping_add_and_mul() {
+    let (doc, source_path) =
+        record_and_dump_full("test_u16_wrapping_add_and_mul", "u16_wrapping_test.leo");
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_eq!(
+        observed_int_vars(&doc),
+        vec![
+            ("near_max".to_string(), 65_535),
+            ("one".to_string(), 1),
+            ("wrapped_sum".to_string(), 0),
+            ("big".to_string(), 40_000),
+            ("two".to_string(), 2),
+            ("wrapped_prod".to_string(), 14_464),
+        ]
+    );
+    // Wrapping methods are non-trapping: no LeoOverflow io_event.
+    assert!(observed_io_events(&doc).is_empty());
+}
+
+#[test]
+fn test_cast_after_struct_literal_member() {
+    let (doc, source_path) = record_and_dump_full(
+        "test_cast_after_struct_literal_member",
+        "cast_struct_member_test.leo",
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    let narrow = named_var_values(&doc, "narrow");
+    assert_eq!(narrow.len(), 1, "narrow bound once; got {narrow:?}");
+    assert_eq!(
+        narrow[0]["kind"].as_str(),
+        Some("Int"),
+        "narrow = {}",
+        narrow[0]
+    );
+    assert_eq!(narrow[0]["i"].as_i64(), Some(44));
+}
+
+#[test]
+fn test_parenthesised_conditions_in_ternaries() {
+    let (doc, source_path) = record_and_dump_full(
+        "test_parenthesised_conditions_in_ternaries",
+        "paren_condition_test.leo",
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_eq!(
+        observed_int_vars(&doc),
+        vec![
+            ("a".to_string(), 3),
+            ("b".to_string(), 4),
+            ("sign".to_string(), 2),
+            ("pick".to_string(), 10),
+            ("total".to_string(), 12),
+        ]
+    );
+}
+
+#[test]
+fn test_sum_of_array_element_reads() {
+    let (doc, source_path) = record_and_dump_full(
+        "test_sum_of_array_element_reads",
+        "array_index_sum_test.leo",
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    // `xs` is a Sequence, so read `total` directly instead of via
+    // observed_int_vars.
+    let total = named_var_values(&doc, "total");
+    assert_eq!(total.len(), 1, "total bound once; got {total:?}");
+    assert_eq!(
+        total[0]["kind"].as_str(),
+        Some("Int"),
+        "total = {}",
+        total[0]
+    );
+    assert_eq!(total[0]["i"].as_i64(), Some(40));
+}
