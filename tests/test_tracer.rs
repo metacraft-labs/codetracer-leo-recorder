@@ -643,9 +643,8 @@ fn test_help_mentions_ct_print() {
 // rather than weaken the assertion.
 //
 // Where the recorder's current behaviour deviates from what the
-// language semantics dictate -- e.g. multi-line `if`/`else` bodies
-// or argumentful function calls not being parsed because the source-
-// level parser is hand-rolled and very limited -- the deviation is
+// language semantics dictate -- e.g. a construct the hand-rolled,
+// limited source-level parser does not handle yet -- the deviation is
 // documented inline as `RECORDER BUG: ...` and a parallel `#[ignore]`d
 // assertion captures the spec-correct expectation so it surfaces the
 // moment the recorder catches up.
