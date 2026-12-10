@@ -938,6 +938,14 @@ impl LeoTracer {
     /// post-cast type chain round-trips through ct-print --full.
     /// `output rN as TYPE.private` produces a CloseFrame whose
     /// `return_value` payload is rN's value typed as TYPE.
+    ///
+    /// `is.eq A B into D` writes a `bool` register; `ternary C A B
+    /// into D` copies A or B (value and type) as C is true or false.
+    /// `assert.eq A B` records a step on its line.  When it holds it
+    /// records nothing else; when it fails it records an
+    /// `EventLogKind::Error` io_event with metadata `AleoAssertEq` on
+    /// that step and halts the function, which then never reaches its
+    /// `output` and closes without a return value.
     fn emit_aleo_dialect_trace(&mut self, source_path: &Path, source_code: &str) {
         let lines: Vec<&str> = source_code.lines().collect();
         let mut i = 0;
@@ -981,12 +989,16 @@ impl LeoTracer {
                 Line(func_line as i64),
             );
 
-            // Walk body to collect `input` declarations + arithmetic
-            // instructions + `output` declarations.
+            // Walk body to collect `input` declarations, the
+            // register-writing and assertion instructions, and the
+            // `output` declaration.  A failed `assert.eq` halts the
+            // function: no later instruction runs and `output` is
+            // never reached.
             let mut registers: HashMap<usize, AleoDialectReg> = HashMap::new();
             let mut input_regs: Vec<(usize, String)> = Vec::new();
-            let mut steps: Vec<(u32, usize, AleoDialectReg)> = Vec::new(); // (line, dest, post-instr value)
+            let mut steps: Vec<AleoDialectStep> = Vec::new();
             let mut output: Option<(u32, usize, String)> = None; // (line, src_reg, declared type)
+            let mut halted = false;
             for (line_num, raw) in &body {
                 let s = raw.trim().trim_end_matches(';').trim();
                 if let Some(rest) = s.strip_prefix("input ") {
@@ -1021,13 +1033,76 @@ impl LeoTracer {
                     }
                     continue;
                 }
-                // Arithmetic shapes: `add A B into D;` `mul A B into D;`
-                // `cast A into D as TYPE;`
+                // Instruction shapes: `add A B into D;` `mul A B into D;`
+                // `cast A into D as TYPE;` `is.eq A B into D;`
+                // `ternary C A B into D;` `assert.eq A B;`
                 let tokens: Vec<&str> = s.split_whitespace().collect();
                 if tokens.is_empty() {
                     continue;
                 }
                 let op = tokens[0];
+                if op == "assert.eq" {
+                    // `assert.eq A B`: holds when both operands resolve
+                    // to the same value.  An operand that does not
+                    // resolve (an unset register) cannot satisfy it.
+                    if tokens.len() >= 3 {
+                        let a = aleo_dialect_resolve(tokens[1], &registers);
+                        let b = aleo_dialect_resolve(tokens[2], &registers);
+                        let holds = matches!((a, b), (Some(a), Some(b)) if a == b);
+                        steps.push(AleoDialectStep::AssertEq {
+                            line: *line_num,
+                            failure: (!holds).then(|| s.to_string()),
+                        });
+                        if !holds {
+                            halted = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if op == "is.eq" {
+                    // `is.eq A B into D`: D is a boolean.
+                    if tokens.len() >= 5 && tokens[3] == "into" {
+                        let a = aleo_dialect_resolve(tokens[1], &registers);
+                        let b = aleo_dialect_resolve(tokens[2], &registers);
+                        if let Some(dest) = parse_aleo_dialect_register(tokens[4]) {
+                            let equal = matches!((a, b), (Some(a), Some(b)) if a == b);
+                            let r = AleoDialectReg {
+                                value: i64::from(equal),
+                                type_name: "bool".to_string(),
+                            };
+                            registers.insert(dest, r.clone());
+                            steps.push(AleoDialectStep::Write {
+                                line: *line_num,
+                                dest,
+                                reg: r,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                if op == "ternary" {
+                    // `ternary C A B into D`: D is A when C is true,
+                    // B otherwise, with the selected operand's type.
+                    if tokens.len() >= 6 && tokens[4] == "into" {
+                        let cond = aleo_dialect_resolve(tokens[1], &registers).unwrap_or(0) != 0;
+                        let chosen = if cond { tokens[2] } else { tokens[3] };
+                        if let Some(dest) = parse_aleo_dialect_register(tokens[5]) {
+                            let r = AleoDialectReg {
+                                value: aleo_dialect_resolve(chosen, &registers).unwrap_or(0),
+                                type_name: aleo_dialect_operand_type(chosen, &registers)
+                                    .unwrap_or_else(|| "u32".to_string()),
+                            };
+                            registers.insert(dest, r.clone());
+                            steps.push(AleoDialectStep::Write {
+                                line: *line_num,
+                                dest,
+                                reg: r,
+                            });
+                        }
+                    }
+                    continue;
+                }
                 if op == "cast" {
                     // `cast rA into rD as TYPE`
                     if tokens.len() >= 5 && tokens[2] == "into" && tokens[4] == "as" {
@@ -1052,7 +1127,11 @@ impl LeoTracer {
                                 type_name: target_type,
                             };
                             registers.insert(dest, r.clone());
-                            steps.push((*line_num, dest, r));
+                            steps.push(AleoDialectStep::Write {
+                                line: *line_num,
+                                dest,
+                                reg: r,
+                            });
                         }
                     }
                     continue;
@@ -1093,7 +1172,11 @@ impl LeoTracer {
                             type_name,
                         };
                         registers.insert(dest, r.clone());
-                        steps.push((*line_num, dest, r));
+                        steps.push(AleoDialectStep::Write {
+                            line: *line_num,
+                            dest,
+                            reg: r,
+                        });
                     }
                 }
             }
@@ -1101,8 +1184,7 @@ impl LeoTracer {
             // Stage args from inputs and emit the call_entry.
             for (reg_idx, type_name) in &input_regs {
                 let value = registers.get(reg_idx).map(|r| r.value).unwrap_or(0);
-                let type_id = self.ensure_int_type(type_name);
-                let record = ValueRecord::Int { i: value, type_id };
+                let record = self.aleo_dialect_record(value, type_name);
                 let arg_name = format!("r{reg_idx}");
                 TraceWriter::arg(&mut *self.writer, &arg_name, record);
             }
@@ -1113,8 +1195,7 @@ impl LeoTracer {
             TraceWriter::register_step(&mut *self.writer, source_path, Line(func_line as i64));
             for (reg_idx, type_name) in &input_regs {
                 let value = registers.get(reg_idx).map(|r| r.value).unwrap_or(0);
-                let type_id = self.ensure_int_type(type_name);
-                let record = ValueRecord::Int { i: value, type_id };
+                let record = self.aleo_dialect_record(value, type_name);
                 let var_name = format!("r{reg_idx}");
                 TraceWriter::register_variable_with_full_value(
                     &mut *self.writer,
@@ -1123,41 +1204,84 @@ impl LeoTracer {
                 );
             }
 
-            // Per-instruction steps.
-            for (line_num, dest, reg) in &steps {
-                TraceWriter::register_step(&mut *self.writer, source_path, Line(*line_num as i64));
-                let type_id = self.ensure_int_type(&reg.type_name);
-                let record = ValueRecord::Int {
-                    i: reg.value,
-                    type_id,
-                };
-                let var_name = format!("r{dest}");
-                TraceWriter::register_variable_with_full_value(
-                    &mut *self.writer,
-                    &var_name,
-                    record,
-                );
+            // Per-instruction steps.  A register write surfaces the
+            // destination register's post-instruction value; an
+            // assertion surfaces only its step, plus an Error io_event
+            // on that step when it failed (a passing assertion records
+            // no io_event).
+            for step in &steps {
+                match step {
+                    AleoDialectStep::Write { line, dest, reg } => {
+                        TraceWriter::register_step(
+                            &mut *self.writer,
+                            source_path,
+                            Line(*line as i64),
+                        );
+                        let record = self.aleo_dialect_record(reg.value, &reg.type_name);
+                        let var_name = format!("r{dest}");
+                        TraceWriter::register_variable_with_full_value(
+                            &mut *self.writer,
+                            &var_name,
+                            record,
+                        );
+                    }
+                    AleoDialectStep::AssertEq { line, failure } => {
+                        TraceWriter::register_step(
+                            &mut *self.writer,
+                            source_path,
+                            Line(*line as i64),
+                        );
+                        if let Some(text) = failure {
+                            TraceWriter::register_special_event(
+                                &mut *self.writer,
+                                EventLogKind::Error,
+                                "AleoAssertEq",
+                                text,
+                            );
+                        }
+                    }
+                }
             }
 
-            // Output step + register_return.
-            if let Some((out_line, out_reg, out_type)) = output {
-                TraceWriter::register_step(&mut *self.writer, source_path, Line(out_line as i64));
-                let value = registers.get(&out_reg).map(|r| r.value).unwrap_or(0);
-                let type_id = self.ensure_int_type(&out_type);
-                let record = ValueRecord::Int { i: value, type_id };
-                // Emit the output register as a step variable too so
-                // downstream tooling sees the post-cast / post-output
-                // value attributed to the output line.
-                let var_name = format!("r{out_reg}");
-                TraceWriter::register_variable_with_full_value(
-                    &mut *self.writer,
-                    &var_name,
-                    record.clone(),
-                );
-                TraceWriter::register_return(&mut *self.writer, record);
-            } else {
-                TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+            // Output step + register_return.  A halted function never
+            // reaches its `output` and closes without a return value.
+            match output {
+                Some((out_line, out_reg, out_type)) if !halted => {
+                    TraceWriter::register_step(
+                        &mut *self.writer,
+                        source_path,
+                        Line(out_line as i64),
+                    );
+                    let value = registers.get(&out_reg).map(|r| r.value).unwrap_or(0);
+                    let record = self.aleo_dialect_record(value, &out_type);
+                    // Emit the output register as a step variable too so
+                    // downstream tooling sees the post-cast / post-output
+                    // value attributed to the output line.
+                    let var_name = format!("r{out_reg}");
+                    TraceWriter::register_variable_with_full_value(
+                        &mut *self.writer,
+                        &var_name,
+                        record.clone(),
+                    );
+                    TraceWriter::register_return(&mut *self.writer, record);
+                }
+                _ => TraceWriter::register_return(&mut *self.writer, NONE_VALUE),
             }
+        }
+    }
+
+    /// Wire-format record for a bare-`.aleo` register value of
+    /// `type_name`: a `Bool` for `bool` registers (the result of
+    /// `is.eq`), an `Int` for the integer types.
+    fn aleo_dialect_record(&mut self, value: i64, type_name: &str) -> ValueRecord {
+        let type_id = self.ensure_int_type(type_name);
+        if type_name == "bool" {
+            ValueRecord::Bool {
+                b: value != 0,
+                type_id,
+            }
+        } else {
+            ValueRecord::Int { i: value, type_id }
         }
     }
 
@@ -3080,6 +3204,21 @@ struct AleoDialectReg {
     type_name: String,
 }
 
+/// One recorded instruction of a bare `.aleo` function, in execution
+/// order.
+#[derive(Clone, Debug)]
+enum AleoDialectStep {
+    /// An instruction that writes `reg` into register `dest`.
+    Write {
+        line: u32,
+        dest: usize,
+        reg: AleoDialectReg,
+    },
+    /// An `assert.eq`; `failure` carries the instruction text when it
+    /// did not hold.
+    AssertEq { line: u32, failure: Option<String> },
+}
+
 impl AsAleoRegisterValue for AleoDialectReg {
     fn value(&self) -> i64 {
         self.value
@@ -3105,7 +3244,34 @@ fn aleo_dialect_resolve(
     if let Some(reg_idx) = parse_aleo_dialect_register(stripped) {
         return registers.get(&reg_idx).map(|r| r.value());
     }
+    match stripped {
+        "true" => return Some(1),
+        "false" => return Some(0),
+        _ => {}
+    }
     parse_typed_literal(stripped).or_else(|| stripped.parse::<i64>().ok())
+}
+
+/// The type of an Aleo-dialect operand: a register's current type,
+/// `bool` for `true` / `false`, or a typed literal's suffix (`2u32`
+/// -> `u32`).  `None` for an unset register or an untyped token.
+fn aleo_dialect_operand_type(
+    token: &str,
+    registers: &HashMap<usize, AleoDialectReg>,
+) -> Option<String> {
+    let stripped = token.trim().trim_end_matches(',').trim_end_matches(';');
+    if let Some(reg_idx) = parse_aleo_dialect_register(stripped) {
+        return registers.get(&reg_idx).map(|r| r.type_name.clone());
+    }
+    if stripped == "true" || stripped == "false" {
+        return Some("bool".to_string());
+    }
+    let digits_end = stripped
+        .char_indices()
+        .find(|(i, c)| !(c.is_ascii_digit() || (*i == 0 && *c == '-')))
+        .map(|(i, _)| i)?;
+    let suffix = &stripped[digits_end..];
+    (digits_end > 0 && parse_typed_literal(stripped).is_some()).then(|| suffix.to_string())
 }
 
 /// Tiny accessor trait so `aleo_dialect_resolve` can pull the
@@ -6161,5 +6327,55 @@ finalize transfer:
         assert_eq!(trace.io_events[1].text, "vault[7] = 8");
         assert_eq!(trace.io_events[1].after_binding, 2);
         assert!(trace.io_events[1].line.is_some());
+    }
+
+    #[test]
+    fn test_aleo_dialect_operand_resolution_and_types() {
+        let mut registers: HashMap<usize, AleoDialectReg> = HashMap::new();
+        registers.insert(
+            0,
+            AleoDialectReg {
+                value: 1,
+                type_name: "bool".to_string(),
+            },
+        );
+        registers.insert(
+            1,
+            AleoDialectReg {
+                value: 9,
+                type_name: "u64".to_string(),
+            },
+        );
+
+        assert_eq!(aleo_dialect_resolve("r1", &registers), Some(9));
+        assert_eq!(aleo_dialect_resolve("r7", &registers), None);
+        assert_eq!(aleo_dialect_resolve("true", &registers), Some(1));
+        assert_eq!(aleo_dialect_resolve("false;", &registers), Some(0));
+        assert_eq!(aleo_dialect_resolve("2u32", &registers), Some(2));
+
+        assert_eq!(
+            aleo_dialect_operand_type("r0", &registers).as_deref(),
+            Some("bool")
+        );
+        assert_eq!(
+            aleo_dialect_operand_type("r1", &registers).as_deref(),
+            Some("u64")
+        );
+        assert_eq!(aleo_dialect_operand_type("r7", &registers), None);
+        assert_eq!(
+            aleo_dialect_operand_type("false", &registers).as_deref(),
+            Some("bool")
+        );
+        assert_eq!(
+            aleo_dialect_operand_type("2u32", &registers).as_deref(),
+            Some("u32")
+        );
+        assert_eq!(
+            aleo_dialect_operand_type("-3i64", &registers).as_deref(),
+            Some("i64")
+        );
+        assert_eq!(aleo_dialect_operand_type("7", &registers), None);
+        assert_eq!(aleo_dialect_operand_type("u32", &registers), None);
+        assert_eq!(aleo_dialect_operand_type("2xyz", &registers), None);
     }
 }

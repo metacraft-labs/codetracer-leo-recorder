@@ -3775,3 +3775,226 @@ fn test_commitment_test_via_ct_print_full() {
     assert_eq!(rc_rv["kind"].as_str(), Some("Bool"));
     assert_eq!(rc_rv["b"].as_bool(), Some(true));
 }
+
+// --- aleo_branch_ternary_test.aleo ----------------------------------------
+
+/// Records `aleo_branch_ternary_test.aleo`, a bare `.aleo` program
+/// with two functions exercising the conditional opcodes `is.eq`,
+/// `ternary` and the instruction-level assertion `assert.eq`.
+///
+/// Both functions see r0 = 5 and r1 = 6 (the recorder's synthesised
+/// private inputs).  The test pins:
+///
+///   1. `is.eq` writes a typed `Bool` into its destination register
+///      (false in `passing`, true in `failing`) under a `bool` type
+///      id distinct from the `u32` inputs.
+///   2. `ternary` selects the operand named by the condition: the
+///      false arm (r1 = 6) in `passing`, the true arm (r0 = 5) in
+///      `failing`, keeping the operands' `u32` type id.
+///   3. A passing `assert.eq` records a step on its line and NO
+///      io_event; `passing` then reaches `output` and returns 6.
+///   4. A failing `assert.eq` records a step on its line and exactly
+///      one `Error` io_event with metadata `AleoAssertEq`, attributed
+///      to that step.  The function halts there: the `output` line
+///      gets no step and the frame closes without a return value
+///      (`Void`).
+#[test]
+fn test_aleo_branch_ternary_test_passing_no_event_failing_event() {
+    let (doc, source_path) = record_and_dump_full(
+        "test_aleo_branch_ternary_test_passing_no_event_failing_event",
+        "aleo_branch_ternary_test.aleo",
+    );
+
+    assert_metadata_program_ends_with(&doc, &source_path);
+
+    let functions: Vec<&str> = doc["functions"]
+        .as_array()
+        .expect("functions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    // `<toplevel>` heads the table: it is the call tree's root, which
+    // `start` registers before any function the recorder declares
+    // (trace-events.md, "Recorder Integration — Starting a Recording").
+    assert_eq!(functions, vec!["<toplevel>", "passing", "failing"]);
+
+    let counts = &doc["counts"];
+    // `<toplevel>` + passing + failing.
+    assert_eq!(counts["calls"].as_u64(), Some(3), "calls; counts={counts}");
+    // 1 absolute top-level step
+    // + passing: entry, is.eq, ternary, assert.eq, output = 5
+    // + failing: entry, is.eq, ternary, assert.eq          = 4
+    // (the failing function halts at its assertion, so its `output`
+    // line gets no step).
+    assert_eq!(counts["steps"].as_u64(), Some(10), "steps; counts={counts}");
+    // Only the failing assertion records an io_event.
+    assert_eq!(
+        counts["io_events"].as_u64(),
+        Some(1),
+        "io_events; counts={counts}"
+    );
+
+    assert_step_indices_monotonic(&doc);
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec![
+            "<toplevel>".to_string(),
+            "passing".to_string(),
+            "failing".to_string()
+        ]
+    );
+
+    let events = doc["events"].as_array().expect("events array");
+
+    // ----- Step lines per function ----------------------------------
+    let step_lines = |function: &str| -> Vec<i64> {
+        events
+            .iter()
+            .filter(|e| e["kind"] == "step" && e["function"] == function)
+            .map(|e| e["line"].as_i64().expect("step line"))
+            .collect()
+    };
+    // passing: signature (29), is.eq (32), ternary (33),
+    // assert.eq (34), output (35).
+    assert_eq!(step_lines("passing"), vec![29, 32, 33, 34, 35]);
+    // failing: signature (37), is.eq (40), ternary (41),
+    // assert.eq (42).  No step on the unreached output (43).
+    assert_eq!(step_lines("failing"), vec![37, 40, 41, 42]);
+
+    // ----- Step variables: (function, name, kind, payload, type_id) --
+    // Bools decode with `b`, Ints with `i`; the payload column
+    // holds either, as a string, so one sequence pins both.
+    let vars: Vec<(String, String, String, String, i64)> = events
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .flat_map(|e| {
+            let function = e["function"].as_str().expect("function").to_string();
+            e["vars"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |v| (function.clone(), v))
+        })
+        .map(|(function, v)| {
+            let value = &v["value"];
+            let kind = value["kind"].as_str().expect("value kind").to_string();
+            let payload = match kind.as_str() {
+                "Int" => value["i"].as_i64().expect("Int.i").to_string(),
+                "Bool" => value["b"].as_bool().expect("Bool.b").to_string(),
+                other => panic!("unexpected value kind {other} in {v}"),
+            };
+            (
+                function,
+                v["varname"].as_str().expect("varname").to_string(),
+                kind,
+                payload,
+                value["type_id"].as_i64().expect("type_id"),
+            )
+        })
+        .collect();
+    let u32_id = vars
+        .iter()
+        .find(|(f, n, _, _, _)| f == "passing" && n == "r0")
+        .map(|(_, _, _, _, id)| *id)
+        .unwrap_or_else(|| panic!("no r0 in passing: {vars:?}"));
+    let bool_id = vars
+        .iter()
+        .find(|(f, n, _, _, _)| f == "passing" && n == "r2")
+        .map(|(_, _, _, _, id)| *id)
+        .unwrap_or_else(|| panic!("no r2 in passing: {vars:?}"));
+    assert_ne!(
+        u32_id, bool_id,
+        "is.eq's boolean result must carry a type id distinct from u32"
+    );
+    let v = |f: &str, n: &str, k: &str, p: &str, id: i64| {
+        (
+            f.to_string(),
+            n.to_string(),
+            k.to_string(),
+            p.to_string(),
+            id,
+        )
+    };
+    assert_eq!(
+        vars,
+        vec![
+            // passing: inputs (arg + entry-step copies), then
+            // r2 = is.eq 5 6, r3 = ternary false 5 6, output r3.
+            v("passing", "r0", "Int", "5", u32_id),
+            v("passing", "r1", "Int", "6", u32_id),
+            v("passing", "r0", "Int", "5", u32_id),
+            v("passing", "r1", "Int", "6", u32_id),
+            v("passing", "r2", "Bool", "false", bool_id),
+            v("passing", "r3", "Int", "6", u32_id),
+            v("passing", "r3", "Int", "6", u32_id),
+            // failing: inputs, r2 = is.eq 5 5, r3 = ternary true 5 6.
+            // Nothing after the failed assertion.
+            v("failing", "r0", "Int", "5", u32_id),
+            v("failing", "r1", "Int", "6", u32_id),
+            v("failing", "r0", "Int", "5", u32_id),
+            v("failing", "r1", "Int", "6", u32_id),
+            v("failing", "r2", "Bool", "true", bool_id),
+            v("failing", "r3", "Int", "5", u32_id),
+        ]
+    );
+
+    // ----- io_events: exactly one, from the failing assert.eq -------
+    let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
+    assert_eq!(io_events.len(), 1, "io events: {io_events:?}");
+    let io = io_events[0];
+    assert_eq!(io["io_kind"].as_str(), Some("Error"), "io event: {io}");
+    assert_eq!(
+        io["metadata"].as_str(),
+        Some("AleoAssertEq"),
+        "io event: {io}"
+    );
+    assert_eq!(
+        io["text"].as_str(),
+        Some("assert.eq r0 r1"),
+        "io event: {io}"
+    );
+    // Attributed to the failing assertion's step (failing, line 42),
+    // not to the passing assertion's step (passing, line 34).
+    let failing_assert_step = events
+        .iter()
+        .find(|e| e["kind"] == "step" && e["function"] == "failing" && e["line"] == 42)
+        .expect("step on the failing assert.eq line");
+    assert_eq!(
+        io["step_id"].as_u64(),
+        failing_assert_step["step_index"].as_u64(),
+        "the Error io_event must sit on the failing assert.eq step; io={io}"
+    );
+
+    // ----- Returns ---------------------------------------------------
+    let returns: Vec<(String, &serde_json::Value)> = events
+        .iter()
+        .filter(|e| e["kind"] == "call_exit")
+        .map(|e| {
+            (
+                e["function"].as_str().expect("function").to_string(),
+                &e["return_value"],
+            )
+        })
+        .collect();
+    assert_eq!(returns.len(), 3, "call exits: {returns:?}");
+    let (name, rv) = &returns[0];
+    assert_eq!(name, "passing");
+    assert_eq!(rv["kind"].as_str(), Some("Int"), "passing returns: {rv}");
+    assert_eq!(rv["i"].as_i64(), Some(6), "passing returns: {rv}");
+    assert_eq!(
+        rv["type_id"].as_i64(),
+        Some(u32_id),
+        "passing returns: {rv}"
+    );
+    let (name, rv) = &returns[1];
+    assert_eq!(name, "failing");
+    assert_eq!(
+        rv["kind"].as_str(),
+        Some("Void"),
+        "failing halted at its assertion and must return no value; got {rv}"
+    );
+    let (name, rv) = &returns[2];
+    assert_eq!(name, "<toplevel>");
+    assert_eq!(rv["kind"].as_str(), Some("Void"));
+}
