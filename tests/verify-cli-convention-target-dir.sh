@@ -1,139 +1,204 @@
 #!/usr/bin/env bash
-# `tests/verify-cli-convention-no-silent-skip.sh` must check the recorder
-# that Cargo actually built, wherever Cargo's configuration puts it.
+# Regression test for `tests/verify-cli-convention-no-silent-skip.sh`:
+# the CLI-convention verifier must check the recorder binary that Cargo
+# actually built, wherever Cargo's target directory is, and must still
+# fail loudly when there is no build.
 #
-# Cargo writes its output to the directory `CARGO_TARGET_DIR` (or
-# `build.target-dir`, or `--target-dir`) selects, and some CI hosts point
-# it outside the checkout. The CLI verifier used to run the binary from a
-# hard-coded `<checkout>/target/debug/`, so on such a host it stopped with
-# "recorder binary not found", and with an older build left in `target/`
-# it checked that stale binary instead of the one just built.
+# Cargo writes build output to the directory its configuration selects
+# (`CARGO_TARGET_DIR`, `build.target-dir`, `--target-dir`), which some CI
+# runners point outside the checkout. A verifier that looks for the
+# binary under `<checkout>/target/debug/` then reports it missing, or
+# verifies a stale binary an earlier build left there.
 #
-# The verifier runs on a scratch copy of this checkout (its sibling
-# checkouts, which `Cargo.toml` reaches by relative path, are symlinked next
-# to the copy), so this script never writes to the real checkout and does
-# not depend on whether it already has a `target/` directory. It asserts:
+# The verifier is copied, unchanged, into scratch checkouts of a stub
+# crate named `codetracer-leo-recorder` whose CLI output satisfies
+# every assertion of the verifier. Each scratch checkout has no
+# `target/` until a scenario plants one, so the result does not depend
+# on what the real checkout holds (`just lint` runs the verifier first,
+# which fills `<checkout>/target/debug/`). The test needs no recorder
+# build and leaves the real checkout untouched. Scenarios:
 #
-#   1. With `CARGO_TARGET_DIR` pointing at an empty scratch directory, the
-#      verifier exits 0, the recorder is built in that directory, and no
-#      `target/` directory appears in the checkout.
-#   2. With a stale recorder left at `target/debug/` (one whose `--help`
-#      breaks the conventions), the verifier still exits 0: it checks the
-#      binary Cargo built, not the stale one.
-#   3. When the build cannot run (a `cargo` that always fails is first on
-#      PATH), the verifier exits non-zero and reports no success.
+#   1. `CARGO_TARGET_DIR` points at an empty scratch directory: the
+#      verifier passes, the build lands there, and no `target/` appears
+#      in the checkout.
+#   2. As 1, but a stale binary under `<checkout>/target/debug/`
+#      advertises `--format`: the verifier still passes, because it runs
+#      the fresh build rather than the stale binary.
+#   3. `CARGO_TARGET_DIR` is unset and the checkout's
+#      `.cargo/config.toml` sets `build.target-dir` outside it: the
+#      verifier passes and no `target/` appears in the checkout.
+#   4. The stub crate does not compile: the verifier fails.
 #
-# Case 1 builds the recorder from scratch, so this script takes about as
-# long as a clean debug build.
+# The built binary is looked for anywhere under the target directory,
+# by name with or without `.exe`, so a `CARGO_BUILD_TARGET` triple
+# directory or a Windows host does not fail the test falsely.
 #
-# Wire-up: `just lint` runs this script (`just verify-cli-convention-target-dir`).
+# Wire-up: `just lint` runs this script right after the verifier.
 #
-# Exit codes: 0 every assertion held; 1 an assertion failed (printed first).
+# Exit codes:
+#   0  all scenarios behaved as expected
+#   1  a scenario did not (the reason and the verifier's output are
+#      printed to stderr)
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-WORKSPACE="$(cd "${REPO_ROOT}/.." && pwd)"
-REPO_NAME="$(basename "${REPO_ROOT}")"
-RECORDER="codetracer-leo-recorder"
+VERIFIER="${SCRIPT_DIR}/verify-cli-convention-no-silent-skip.sh"
+BIN_NAME="codetracer-leo-recorder"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "${WORK}"' EXIT
 
 fail() {
-  echo "FAIL: $*" >&2
+  echo "FAIL: $1" >&2
+  if [[ -n "${2:-}" ]]; then
+    echo "----- verifier output -----" >&2
+    echo "$2" >&2
+    echo "---------------------------" >&2
+  fi
   exit 1
 }
 
-SCRATCH="$(mktemp -d)"
-trap 'rm -rf "${SCRATCH}"' EXIT
+# write_file <path>: writes stdin to <path> (bash only, no `cat`).
+write_file() {
+  printf '%s\n' "$(</dev/stdin)" > "$1"
+}
 
-# A copy of the checkout without its build output or VCS metadata, beside
-# symlinks to every sibling of the real checkout.
-COPY_WORKSPACE="${SCRATCH}/workspace"
-COPY="${COPY_WORKSPACE}/${REPO_NAME}"
-mkdir -p "${COPY}"
-for sibling in "${WORKSPACE}"/* "${WORKSPACE}"/.[!.]*; do
-  [[ -e "${sibling}" ]] || continue
-  [[ "$(basename "${sibling}")" == "${REPO_NAME}" ]] && continue
-  ln -s "${sibling}" "${COPY_WORKSPACE}/$(basename "${sibling}")"
-done
-tar -C "${REPO_ROOT}" --exclude=./target --exclude=./.git -cf - . | tar -C "${COPY}" -xf -
-VERIFIER="${COPY}/tests/verify-cli-convention-no-silent-skip.sh"
+# built_into <dir>: true when the stub's binary is anywhere under <dir>.
+built_into() {
+  [[ -n "$(find "$1" -type f \( -name "${BIN_NAME}" -o -name "${BIN_NAME}.exe" \) \
+    -path '*/debug/*')" ]]
+}
 
-TARGET_DIR="${SCRATCH}/cargo-target"
-mkdir -p "${TARGET_DIR}"
+# make_checkout <dir>: a stub crate plus a copy of the verifier, laid out
+# the way the verifier expects (it resolves the checkout as `tests/..`).
+make_checkout() {
+  local root="$1"
+  mkdir -p "${root}/src" "${root}/tests"
+  cp "${VERIFIER}" "${root}/tests/"
+  write_file "${root}/Cargo.toml" <<'EOF'
+[package]
+name = "codetracer-leo-recorder"
+version = "0.1.0"
+edition = "2021"
 
+# Keep the stub out of any workspace above the scratch directory.
+[workspace]
+EOF
+  write_file "${root}/src/main.rs" <<'EOF'
+// Stub recorder: just enough CLI surface for the convention verifier.
+// Source references it greps for: CODETRACER_LEO_RECORDER_OUT_DIR,
+// CODETRACER_LEO_RECORDER_DISABLED.
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = match args.as_slice() {
+        ["--version"] => "codetracer-leo-recorder 0.1.0",
+        [_, "--help"] => "Options:\n  --out-dir <DIR>\n  -h, --help",
+        _ => concat!(
+            "Usage: codetracer-leo-recorder <COMMAND>\n",
+            "Convert a trace with `ct print`.\n",
+            "Options:\n  -h, --help\n  -V, --version"
+        ),
+    };
+    println!("{out}");
+}
+EOF
+  ( cd "${root}" && cargo generate-lockfile --offline --quiet )
+}
+
+# run_verifier <checkout> <target-dir>: prints the verifier's output and
+# returns its exit status. An empty <target-dir> unsets CARGO_TARGET_DIR.
 run_verifier() {
-  # run_verifier <log> [env assignments...]: the verifier's exit status.
-  local log="$1"
-  shift
-  local status=0
-  env "$@" CARGO_TARGET_DIR="${TARGET_DIR}" bash "${VERIFIER}" > "${log}" 2>&1 || status=$?
-  return "${status}"
+  if [[ -n "$2" ]]; then
+    CARGO_TARGET_DIR="$2" bash "$1/tests/verify-cli-convention-no-silent-skip.sh" 2>&1
+  else
+    ( unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
+      bash "$1/tests/verify-cli-convention-no-silent-skip.sh" 2>&1 )
+  fi
 }
 
 # ---------------------------------------------------------------------------
-# 1. The verifier follows CARGO_TARGET_DIR.
+# 1. Empty scratch CARGO_TARGET_DIR, no target/ in the checkout
 # ---------------------------------------------------------------------------
 
+CHECKOUT="${WORK}/clean/${BIN_NAME}"
+TARGET_DIR="${WORK}/clean/cargo-target"
+make_checkout "${CHECKOUT}"
+mkdir -p "${TARGET_DIR}"
+
 status=0
-run_verifier "${SCRATCH}/fresh.log" || status=$?
+out="$(run_verifier "${CHECKOUT}" "${TARGET_DIR}")" || status=$?
 if [[ "${status}" -ne 0 ]]; then
-  cat "${SCRATCH}/fresh.log" >&2
-  fail "verifier exited ${status} with CARGO_TARGET_DIR outside the checkout; expected 0"
+  fail "verifier exited ${status} with CARGO_TARGET_DIR=${TARGET_DIR}" "${out}"
 fi
-echo "ok: verifier exits 0 with CARGO_TARGET_DIR outside the checkout"
-
-if [[ ! -x "${TARGET_DIR}/debug/${RECORDER}" && ! -x "${TARGET_DIR}/debug/${RECORDER}.exe" ]]; then
-  fail "the recorder was not built in CARGO_TARGET_DIR (${TARGET_DIR}/debug)"
-fi
-echo "ok: the recorder was built in CARGO_TARGET_DIR"
-
-[[ ! -e "${COPY}/target" ]] ||
-  fail "the verifier created target/ in the checkout although CARGO_TARGET_DIR points elsewhere"
-echo "ok: no target/ directory created in the checkout"
+built_into "${TARGET_DIR}" ||
+  fail "the recorder was not built into CARGO_TARGET_DIR=${TARGET_DIR}" "${out}"
+[[ ! -e "${CHECKOUT}/target" ]] ||
+  fail "the verifier created ${CHECKOUT}/target although CARGO_TARGET_DIR is set" "${out}"
+echo "ok: verifier passes with an out-of-tree CARGO_TARGET_DIR and creates no target/"
 
 # ---------------------------------------------------------------------------
-# 2. A stale binary under target/debug/ is not what gets verified.
+# 2. A stale binary under <checkout>/target/debug/ is not the one verified
 # ---------------------------------------------------------------------------
 
-mkdir -p "${COPY}/target/debug"
-for stale in "${COPY}/target/debug/${RECORDER}" "${COPY}/target/debug/${RECORDER}.exe"; do
-  cat > "${stale}" <<'EOF'
+CHECKOUT="${WORK}/stale/${BIN_NAME}"
+TARGET_DIR="${WORK}/stale/cargo-target"
+make_checkout "${CHECKOUT}"
+mkdir -p "${TARGET_DIR}" "${CHECKOUT}/target/debug"
+write_file "${CHECKOUT}/target/debug/${BIN_NAME}" <<'EOF'
 #!/usr/bin/env bash
-# A stale recorder build: its --help still offers --format.
-echo "stale codetracer-leo-recorder --format <FORMAT> --out-dir --help --version ct print"
+echo "stale recorder: --format <FORMAT> (CODETRACER_FORMAT); see ct print; --help --version --out-dir"
 EOF
-  chmod +x "${stale}"
-done
+chmod +x "${CHECKOUT}/target/debug/${BIN_NAME}"
 
 status=0
-run_verifier "${SCRATCH}/stale.log" || status=$?
+out="$(run_verifier "${CHECKOUT}" "${TARGET_DIR}")" || status=$?
 if [[ "${status}" -ne 0 ]]; then
-  cat "${SCRATCH}/stale.log" >&2
-  fail "verifier exited ${status} with a stale binary in target/debug/; it must check the binary Cargo built"
+  fail "verifier exited ${status}: it checked a stale binary instead of the build in CARGO_TARGET_DIR=${TARGET_DIR}" "${out}"
 fi
-echo "ok: verifier ignores a stale binary in target/debug/"
-rm -rf "${COPY}/target"
+echo "ok: verifier checks the fresh build, not a stale target/debug binary"
 
 # ---------------------------------------------------------------------------
-# 3. A build that cannot run still fails the verifier.
+# 3. A repo-level build.target-dir, CARGO_TARGET_DIR unset
 # ---------------------------------------------------------------------------
 
-STUB_BIN="${SCRATCH}/failing-cargo"
-mkdir -p "${STUB_BIN}"
-cat > "${STUB_BIN}/cargo" <<'EOF'
-#!/usr/bin/env bash
-echo "stub cargo: refusing to build" >&2
-exit 1
+CHECKOUT="${WORK}/config/${BIN_NAME}"
+TARGET_DIR="${WORK}/config/cargo-target"
+make_checkout "${CHECKOUT}"
+mkdir -p "${CHECKOUT}/.cargo"
+# Relative to the directory holding `.cargo/`, i.e. the checkout.
+write_file "${CHECKOUT}/.cargo/config.toml" <<'EOF'
+[build]
+target-dir = "../cargo-target"
 EOF
-chmod +x "${STUB_BIN}/cargo"
 
 status=0
-run_verifier "${SCRATCH}/failing.log" PATH="${STUB_BIN}:${PATH}" || status=$?
-if [[ "${status}" -eq 0 ]] || grep -q "all checks passed" "${SCRATCH}/failing.log"; then
-  cat "${SCRATCH}/failing.log" >&2
-  fail "verifier passed although cargo could not build the recorder"
+out="$(run_verifier "${CHECKOUT}" "")" || status=$?
+if [[ "${status}" -ne 0 ]]; then
+  fail "verifier exited ${status} with build.target-dir = ../cargo-target in .cargo/config.toml" "${out}"
 fi
-echo "ok: verifier fails (exit ${status}) when the build fails"
+built_into "${TARGET_DIR}" ||
+  fail "the recorder was not built into the configured target-dir ${TARGET_DIR}" "${out}"
+[[ ! -e "${CHECKOUT}/target" ]] ||
+  fail "the verifier created ${CHECKOUT}/target although build.target-dir is set" "${out}"
+echo "ok: verifier follows a repo-level build.target-dir and creates no target/"
+
+# ---------------------------------------------------------------------------
+# 4. A failing build still fails the verifier
+# ---------------------------------------------------------------------------
+
+CHECKOUT="${WORK}/broken/${BIN_NAME}"
+TARGET_DIR="${WORK}/broken/cargo-target"
+make_checkout "${CHECKOUT}"
+mkdir -p "${TARGET_DIR}"
+echo 'compile_error!("deliberately broken stub");' >> "${CHECKOUT}/src/main.rs"
+
+status=0
+out="$(run_verifier "${CHECKOUT}" "${TARGET_DIR}")" || status=$?
+if [[ "${status}" -eq 0 ]]; then
+  fail "verifier exited 0 although the recorder does not build" "${out}"
+fi
+echo "ok: verifier fails (exit ${status}) when the recorder does not build"
 
 echo "verify-cli-convention-target-dir: all checks passed"

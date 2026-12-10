@@ -39,8 +39,9 @@ verify-cli-convention:
   bash tests/verify-cli-convention-no-silent-skip.sh
 
 # The CLI convention check must verify the recorder Cargo built, wherever
-# CARGO_TARGET_DIR puts it, and must still fail when the build does not run.
-# It rebuilds the recorder in a scratch target directory.
+# CARGO_TARGET_DIR or build.target-dir puts it, and must still fail when the
+# build does not run. It runs the verifier against a stub crate in scratch
+# checkouts, so it needs no recorder build (seconds).
 # ci-test-audit: covered-by lint (`lint` runs this recipe)
 verify-cli-convention-target-dir:
   bash tests/verify-cli-convention-target-dir.sh
