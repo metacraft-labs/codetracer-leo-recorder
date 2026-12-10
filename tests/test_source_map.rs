@@ -96,3 +96,29 @@ function main:
     let map = generate_source_map(leo, aleo);
     assert_eq!(map.resolve("main", 0), Some(("odd.leo".to_string(), 4)));
 }
+
+/// A function written on one line ends on that line: the function declared
+/// on the very next line is still read, and its bindings map to it.
+#[test]
+fn source_map_reads_the_function_after_a_one_line_function() {
+    let leo = "program adj.aleo {
+    function one() -> u32 { return 1u32; }
+    transition main(x: u32) -> u32 {
+        let y: u32 = x * 3u32;
+        return y;
+    }
+}
+";
+    let aleo = "program adj.aleo;
+
+closure one:
+    output 1u32 as u32;
+
+function main:
+    input r0 as u32.private;
+    mul r0 3u32 into r1;
+    output r1 as u32.private;
+";
+    let map = generate_source_map(leo, aleo);
+    assert_eq!(map.resolve("main", 0), Some(("adj.leo".to_string(), 4))); // let y
+}

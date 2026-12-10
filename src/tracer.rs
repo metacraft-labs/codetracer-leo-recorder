@@ -3555,6 +3555,27 @@ fn parse_leo_program(source: &str) -> LeoProgram {
         // Collect body lines.
         let mut body_lines: Vec<(u32, String)> = Vec::new();
         let mut body_end_line = (k + 1) as u32;
+        // A body that opens and closes on the signature line
+        // (`function one() -> u32 { return 1u32; }`) is the text between
+        // its braces, and the next declaration can start on the next line.
+        let one_line_body = started && depth <= 0;
+        if one_line_body {
+            let open = after_signature.find('{').map_or(0, |p| p + 1);
+            let mut close = after_signature.len();
+            let mut level = 1;
+            for (p, ch) in after_signature[open..].char_indices() {
+                match ch {
+                    '{' => level += 1,
+                    '}' => level -= 1,
+                    _ => continue,
+                }
+                if level == 0 {
+                    close = open + p;
+                    break;
+                }
+            }
+            body_lines.push(((k + 1) as u32, after_signature[open..close].to_string()));
+        }
         let mut m = k + 1;
         while m < lines.len() && (depth > 0 || !started) {
             let raw = lines[m];
@@ -3591,7 +3612,7 @@ fn parse_leo_program(source: &str) -> LeoProgram {
                 program_name: current_program.clone(),
             });
         }
-        i = m + 1;
+        i = if one_line_body { k + 1 } else { m + 1 };
     }
 
     let by_name: HashMap<String, LeoFunc> =
