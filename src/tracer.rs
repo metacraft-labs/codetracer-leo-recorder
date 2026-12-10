@@ -3095,6 +3095,15 @@ enum Stmt {
         body: Vec<Stmt>,
         line: u32,
     },
+    /// A statement-level `if`: `then_body` runs when `cond` holds, and
+    /// `else_body` when it does not.  An `else if` is an `else_body`
+    /// holding one nested `If`; with no `else`, `else_body` is empty.
+    If {
+        cond: String,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        line: u32,
+    },
     Return {
         expr: String,
         line: u32,
@@ -3784,9 +3793,11 @@ fn parse_block(body_lines: &[(u32, String)]) -> Vec<Stmt> {
             continue;
         }
 
-        // `if cond { ... } else { ... }` block as a statement -- not
-        // supported as a statement, only as an expression in `let` RHS.
-        // Skip the brace-balanced body so we don't mis-parse its contents.
+        // `if cond { ... } else if cond { ... } else { ... }` as a
+        // statement (the `if` expression on a `let` right-hand side is
+        // parsed with the `let`).  Its lines run to the one where its
+        // braces balance, or to the end of the body when its closing
+        // brace shares a line with an enclosing block's (`} }`).
         if trimmed.starts_with("if ") {
             let mut depth = 0i32;
             for ch in raw.chars() {
@@ -3808,6 +3819,7 @@ fn parse_block(body_lines: &[(u32, String)]) -> Vec<Stmt> {
                 }
                 j += 1;
             }
+            out.extend(parse_if_statement(&body_lines[i..j]));
             i = j;
             continue;
         }
@@ -3936,6 +3948,73 @@ fn parse_block(body_lines: &[(u32, String)]) -> Vec<Stmt> {
         i += 1;
     }
     out
+}
+
+/// Parse a statement-level `if` from its lines: the `if` header through
+/// the line that closes its last branch.  Each branch body is cut out at
+/// its braces, and every piece keeps its source line, so a body that
+/// shares a line with its braces (`if c { x = 1u32; }`) parses the same
+/// as one on lines of its own; a body whose closing brace is not in
+/// `lines` runs to the last line.  An `else if` parses as an `else`
+/// holding the nested `if`.
+fn parse_if_statement(lines: &[(u32, String)]) -> Option<Stmt> {
+    let line = lines.first()?.0;
+    let text = lines
+        .iter()
+        .map(|(_, l)| l.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // `text[from..to]` as `(line, text)` pairs, one per source line.
+    let lines_of = |from: usize, to: usize| -> Vec<(u32, String)> {
+        let first = text[..from].matches('\n').count();
+        text[from..to]
+            .split('\n')
+            .zip(&lines[first..])
+            .map(|(piece, (n, _))| (*n, piece.to_string()))
+            .collect()
+    };
+    // The `}` matching the `{` at `open`, or the end of `text`.
+    let block_end = |open: usize| -> usize {
+        let mut depth = 0i32;
+        for (k, ch) in text[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return open + k;
+                    }
+                }
+                _ => {}
+            }
+        }
+        text.len()
+    };
+    let cond_at = text.find("if ")? + "if ".len();
+    let open = cond_at + text[cond_at..].find('{')?;
+    let close = block_end(open);
+    let then_body = parse_block(&lines_of(open + 1, close));
+    let after = text.get(close + 1..).unwrap_or("").trim_start();
+    let else_body = match after.strip_prefix("else") {
+        Some(rest) => {
+            let rest = rest.trim_start();
+            let rest_at = text.len() - rest.len();
+            if rest.starts_with("if ") {
+                parse_block(&lines_of(rest_at, text.len()))
+            } else if rest.starts_with('{') {
+                parse_block(&lines_of(rest_at + 1, block_end(rest_at)))
+            } else {
+                Vec::new()
+            }
+        }
+        None => Vec::new(),
+    };
+    Some(Stmt::If {
+        cond: text[cond_at..open].trim().to_string(),
+        then_body,
+        else_body,
+        line,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4258,6 +4337,50 @@ fn execute_block(
                         aborted,
                     );
                 }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                line,
+            } => {
+                // The condition is evaluated like an expression statement,
+                // so its IO events land on the `if` line, ahead of the
+                // branch, and an abort in it ends the function.
+                let io_count_before = io_events.len();
+                let sub_count_before = sub_calls.len();
+                let binding_idx = bindings.len();
+                let cv = eval_expr(prog, env, cond, sub_calls, io_events, binding_idx);
+                for e in &mut io_events[io_count_before..] {
+                    e.after_binding = binding_idx;
+                    e.line = Some(*line);
+                }
+                let sub_aborted = sub_calls[sub_count_before..]
+                    .iter()
+                    .any(|sc| sc.trace.aborted);
+                let abort_emitted = io_events[io_count_before..]
+                    .iter()
+                    .any(|e| e.metadata == "LeoFinalizeAbort");
+                if sub_aborted || abort_emitted {
+                    *aborted = true;
+                    return;
+                }
+                let branch = if value_truthy(&cv) {
+                    then_body
+                } else {
+                    else_body
+                };
+                execute_block(
+                    prog,
+                    branch,
+                    env,
+                    bindings,
+                    sub_calls,
+                    asserts,
+                    io_events,
+                    return_value,
+                    aborted,
+                );
             }
             Stmt::Return { expr, .. } => {
                 let sub_count_before = sub_calls.len();
@@ -5510,6 +5633,16 @@ fn collect_callees(prog: &LeoProgram, block: &[Stmt], out: &mut Vec<String>) {
                 collect_callees_in_expr(prog, expr, out);
             }
             Stmt::For { body, .. } => collect_callees(prog, body, out),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_callees_in_expr(prog, cond, out);
+                collect_callees(prog, then_body, out);
+                collect_callees(prog, else_body, out);
+            }
             Stmt::Assert { text, .. } | Stmt::ExprStmt { text, .. } => {
                 collect_callees_in_expr(prog, text, out);
             }

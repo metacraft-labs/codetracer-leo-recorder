@@ -4132,15 +4132,72 @@ fn test_if_in_for_with_shared_closing_line_records() {
         "if_in_for_shared_close_test.leo",
     );
     assert_metadata_program_ends_with(&doc, &source_path);
-    // The loop variable is recorded once per iteration.  (acc is not
-    // pinned: statement-level `if` bodies are not executed today, see
-    // BUG note below.)
+    // The loop variable is recorded once per iteration.
     let iters: Vec<i64> = observed_int_vars(&doc)
         .into_iter()
         .filter(|(n, _)| n == "i")
         .map(|(_, v)| v)
         .collect();
     assert_eq!(iters, vec![0, 1]);
+    // The `if` body runs in the iteration whose condition holds (i == 1),
+    // though its closing brace is on the loop's closing line.
+    assert_eq!(
+        observed_var_sequence(&doc),
+        vec![
+            ("acc".to_string(), 0),
+            ("i".to_string(), 0),
+            ("i".to_string(), 1),
+            ("acc".to_string(), 5),
+        ]
+    );
+}
+
+/// A statement-level `if` runs the branch its condition selects, and only
+/// that branch: on a single line, through an `else if`, and through an
+/// `else`.  Before, `parse_block` skipped every statement-level `if`, so
+/// `acc` stayed 0 and `compute` returned 0.
+#[test]
+fn test_statement_level_if_runs_the_selected_branch() {
+    let (doc, source_path) = record_and_dump_full(
+        "test_statement_level_if_runs_the_selected_branch",
+        "if_statement_test.leo",
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    // acc = 0, then 5 (the one-line `if`), 10 (the `else if`), 11 (the
+    // `else`).  A branch that would have run instead gives another value.
+    assert_eq!(
+        observed_var_sequence(&doc),
+        vec![
+            ("acc".to_string(), 0),
+            ("acc".to_string(), 5),
+            ("acc".to_string(), 10),
+            ("acc".to_string(), 11),
+        ]
+    );
+    let events = doc["events"].as_array().expect("events array");
+    // compute: signature (9), `let` (10), the assignments in the branches
+    // that ran (11, 15, 22), return (24).  No step on a branch that did
+    // not run.
+    let compute_lines: Vec<i64> = events
+        .iter()
+        .filter(|e| e["kind"] == "step" && e["function"] == "compute")
+        .map(|e| e["line"].as_i64().expect("step line"))
+        .collect();
+    assert_eq!(compute_lines, vec![9, 10, 11, 15, 22, 24]);
+    let compute_returns: Vec<i64> = events
+        .iter()
+        .filter(|e| e["kind"] == "call_exit" && e["function"] == "compute")
+        .map(|e| {
+            let rv = &e["return_value"];
+            assert_eq!(
+                rv["kind"].as_str(),
+                Some("Int"),
+                "return value must decode as Int; got {rv}"
+            );
+            rv["i"].as_i64().expect("return value Int.i")
+        })
+        .collect();
+    assert_eq!(compute_returns, vec![11]);
 }
 
 #[test]

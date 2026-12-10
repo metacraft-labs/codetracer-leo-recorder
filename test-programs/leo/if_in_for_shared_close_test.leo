@@ -1,7 +1,7 @@
 // A statement-level `if` inside a `for` whose closing brace shares a
 // line with the loop's closing brace (`} }`).  The structured parser
 // hands the loop body to `parse_block` without that last line, so the
-// `if` is still open when the body runs out; skipping it must stop at
+// `if` is still open when the body runs out; parsing it must stop at
 // the end of the body rather than read past it.
 program if_in_for_shared_close_test.aleo {
     transition compute() -> u32 {
