@@ -176,6 +176,35 @@ fn test_leo_cli_record() {
     assert_valid_ct_file(&out_dir);
 }
 
+/// A comment may hold any text, so a valid program with non-ASCII text in
+/// a comment after a call (`return compute(); // résultat`) records like
+/// any other: `record` exits 0 and writes the trace.
+#[test]
+fn test_leo_cli_record_non_ascii_comment_after_call() {
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let out_dir = tmp_dir.path().join("cli-traces");
+    let source_path = test_programs_dir().join("non_ascii_comment_test.leo");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_codetracer-leo-recorder"))
+        .args([
+            "record",
+            source_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        output.status.success(),
+        "record should succeed on a non-ASCII comment after a call ({}), stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_valid_ct_file(&out_dir);
+}
+
 #[test]
 fn test_leo_function_calls() {
     let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");

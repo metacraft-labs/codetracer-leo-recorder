@@ -5653,16 +5653,17 @@ fn collect_callees(prog: &LeoProgram, block: &[Stmt], out: &mut Vec<String>) {
 fn collect_callees_in_expr(prog: &LeoProgram, expr: &str, out: &mut Vec<String>) {
     // Find every identifier directly followed by `(` and consider it a
     // call site.  Names that aren't in the program are filtered.
+    // Step by whole characters, not bytes: a non-ASCII character (in a
+    // trailing comment, say) spans several bytes, and slicing `expr` at a
+    // byte inside one panics.
     let bytes = expr.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
+    while let Some(c) = expr[i..].chars().next() {
         if c.is_alphabetic() || c == '_' {
             let start = i;
-            while i < bytes.len() {
-                let cc = bytes[i] as char;
+            while let Some(cc) = expr[i..].chars().next() {
                 if cc.is_alphanumeric() || cc == '_' {
-                    i += 1;
+                    i += cc.len_utf8();
                 } else {
                     break;
                 }
@@ -5677,7 +5678,7 @@ fn collect_callees_in_expr(prog: &LeoProgram, expr: &str, out: &mut Vec<String>)
                 out.push(name.to_string());
             }
         } else {
-            i += 1;
+            i += c.len_utf8();
         }
     }
 }
