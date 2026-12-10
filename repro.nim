@@ -321,8 +321,8 @@ package codetracer_leo_recorder:
     # --locked --quiet --bin codetracer-leo-recorder``, so it finds the
     # binary in whatever target directory Cargo is configured to use;
     # ``after`` the cargo test-build edge means the build is already done
-    # when the script runs. Non-cacheable: the script inspects a runtime binary via
-    # automatic monitoring and asserts on ``--help`` text, so it is
+    # when the script runs. Non-cacheable: the script inspects a runtime
+    # binary via automatic monitoring and asserts on ``--help`` text, so it is
     # re-run every ``repro test`` pass (matching ``just test``).
     let cliVerify = shell(
       command = "bash tests/verify-cli-convention-no-silent-skip.sh",
