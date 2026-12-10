@@ -4295,3 +4295,59 @@ fn test_sum_of_array_element_reads() {
     );
     assert_eq!(total[0]["i"].as_i64(), Some(40));
 }
+
+// --- fallback_entry_test.leo -------------------------------------------------
+
+/// A program with no `main` and no `transition` is recorded through the
+/// legacy fallback, which picks the function the trace starts in. Like the
+/// call targets (`find_return_call_target`), that pick must not depend on
+/// `HashMap` iteration order: the same program must give the same trace on
+/// every recording, starting in `alpha`, the first function declared. The
+/// fallback used to start in whichever function its `HashMap` yielded first.
+/// Each `HashMap` gets its own random keys, so every recording below gives
+/// that pick a fresh chance to differ.
+#[test]
+fn test_fallback_entry_is_the_first_declared_function() {
+    let docs: Vec<serde_json::Value> = (0..8)
+        .map(|_| {
+            record_and_dump_full(
+                "test_fallback_entry_is_the_first_declared_function",
+                "fallback_entry_test.leo",
+            )
+            .0
+        })
+        .collect();
+    // Each recording's function table: `<toplevel>`, then the function the
+    // trace starts in.
+    let tables: Vec<Vec<&str>> = docs
+        .iter()
+        .map(|doc| {
+            doc["functions"]
+                .as_array()
+                .expect("functions array")
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        tables,
+        vec![vec!["<toplevel>", "alpha"]; docs.len()],
+        "every recording must start in `alpha`, the first function declared"
+    );
+    for (run, doc) in docs.iter().enumerate() {
+        // The start step (line 1), then alpha's `let` (9) and `return` (10).
+        let step_lines: Vec<i64> = doc["events"]
+            .as_array()
+            .expect("events array")
+            .iter()
+            .filter(|e| e["kind"] == "step")
+            .map(|e| e["line"].as_i64().expect("step line"))
+            .collect();
+        assert_eq!(step_lines, vec![1, 9, 10], "recording {run}");
+        assert_eq!(
+            doc, &docs[0],
+            "recording {run} differs from the first recording of the same program"
+        );
+    }
+}

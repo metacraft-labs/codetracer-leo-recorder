@@ -610,14 +610,17 @@ impl LeoTracer {
                 // Fallback: legacy walk (no transitions parsed by the
                 // structured evaluator).  Preserves backward compat
                 // for finalize-test fixtures whose `function` decls
-                // the structured parser doesn't yet handle.
+                // the structured parser doesn't yet handle.  The walk
+                // starts in the first function declared, not in
+                // whichever one `func_map` iterates first, so the
+                // trace does not depend on hash order.
                 let func_map: HashMap<&str, &LeoFunctionDef> =
                     leo_functions.iter().map(|f| (f.name.as_str(), f)).collect();
-                if let Some(any_fn) = func_map.values().next() {
+                if let Some(first_fn) = leo_functions.first() {
                     self.emit_function_trace(
                         source_path,
                         source_code,
-                        any_fn,
+                        first_fn,
                         &func_map,
                         &HashMap::new(),
                         &AleoSourceMap::empty(),
