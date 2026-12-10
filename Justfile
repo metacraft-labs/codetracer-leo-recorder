@@ -38,6 +38,13 @@ build-ct-print:
 verify-cli-convention:
   bash tests/verify-cli-convention-no-silent-skip.sh
 
+# The CLI convention check must verify the recorder Cargo built, wherever
+# CARGO_TARGET_DIR puts it, and must still fail when the build does not run.
+# It rebuilds the recorder in a scratch target directory.
+# ci-test-audit: covered-by lint (`lint` runs this recipe)
+verify-cli-convention-target-dir:
+  bash tests/verify-cli-convention-target-dir.sh
+
 # The committed Cargo.lock must be exactly the lock of the trace-format tree
 # repro.lock pins and of the sibling checkout (see the script header).
 # ci-test-audit: covered-by test (its first line is this command)
@@ -52,6 +59,7 @@ lint:
   cargo fmt --check
   cargo clippy --locked --all-targets -- -D warnings
   bash tests/verify-cli-convention-no-silent-skip.sh
+  just verify-cli-convention-target-dir
   bash tests/verify-package-no-vacuous-pass.sh
   just verify-packaging-sources
 
