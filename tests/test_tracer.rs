@@ -4228,6 +4228,36 @@ fn test_statement_level_if_runs_the_selected_branch() {
     assert_eq!(compute_returns, vec![11]);
 }
 
+/// The source line of each step in `function`, in emission order.
+fn function_step_lines(doc: &serde_json::Value, function: &str) -> Vec<i64> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "step" && e["function"] == function)
+        .map(|e| e["line"].as_i64().expect("step line"))
+        .collect()
+}
+
+/// The Int return value of each call to `function`, in emission order.
+fn call_exit_ints(doc: &serde_json::Value, function: &str) -> Vec<i64> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "call_exit" && e["function"] == function)
+        .map(|e| {
+            let rv = &e["return_value"];
+            assert_eq!(
+                rv["kind"].as_str(),
+                Some("Int"),
+                "return value must decode as Int; got {rv}"
+            );
+            rv["i"].as_i64().expect("return value Int.i")
+        })
+        .collect()
+}
+
 /// A valid program with non-ASCII text in a comment after a statement in
 /// an `if` body records like any other: `record` exits 0 and writes the
 /// trace.  The call-site scan behind `reachable_functions` walks `if`
@@ -4257,6 +4287,39 @@ fn test_leo_cli_record_non_ascii_comment_in_if_body() {
     );
 
     assert_valid_ct_file(&out_dir);
+}
+
+/// The `else` of a statement-level `if` may start on a line after the `}`
+/// that closes the branch before it, past blank and comment lines.
+/// Before, the `if` ended at that `}`: an `else` line was dropped, and the
+/// statements of a multi-line `else` body ran unconditionally, so `acc`
+/// went 0, 5, 105, 106, 20106.  A statement that only starts with the
+/// letters `else` (`elsewhere = ...`) still runs on its own.
+#[test]
+fn test_else_on_a_line_after_the_closing_brace() {
+    let (doc, source_path) = record_and_dump_full(
+        "test_else_on_a_line_after_the_closing_brace",
+        "if_else_next_line_test.leo",
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_eq!(
+        observed_var_sequence(&doc),
+        vec![
+            ("acc".to_string(), 0),
+            ("elsewhere".to_string(), 0),
+            ("acc".to_string(), 5),
+            ("acc".to_string(), 1005),
+            ("acc".to_string(), 1006),
+            ("elsewhere".to_string(), 1),
+        ]
+    );
+    // compute: signature (11), the `let`s (12, 13), the assignments in the
+    // branches that ran (15, 23, 28), `elsewhere` (34), return (35).
+    assert_eq!(
+        function_step_lines(&doc, "compute"),
+        vec![11, 12, 13, 15, 23, 28, 34, 35]
+    );
+    assert_eq!(call_exit_ints(&doc, "compute"), vec![1007]);
 }
 
 #[test]

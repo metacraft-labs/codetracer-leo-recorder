@@ -3705,6 +3705,7 @@ fn split_top_level_commas(text: &str) -> Vec<String> {
 ///   - `name = expr;`
 ///   - `assert(expr);` / `assert_eq(a, b);`
 ///   - `for var: T in lo..hi { ... }`  (single-line header; body parsed recursively)
+///   - `if cond { ... } else if cond { ... } else { ... }`  (bodies parsed recursively)
 ///   - `return expr;`
 ///
 /// `body_lines` is a slice of `(1-based line number, raw source line)`
@@ -3796,28 +3797,44 @@ fn parse_block(body_lines: &[(u32, String)]) -> Vec<Stmt> {
         // `if cond { ... } else if cond { ... } else { ... }` as a
         // statement (the `if` expression on a `let` right-hand side is
         // parsed with the `let`).  Its lines run to the one where its
-        // braces balance, or to the end of the body when its closing
-        // brace shares a line with an enclosing block's (`} }`).
+        // braces balance, and on through each `else` that starts a later
+        // line, past blank and comment lines (`}` then `else {`).  When
+        // its closing brace shares a line with an enclosing block's
+        // (`} }`), they run to the end of the body.
         if trimmed.starts_with("if ") {
+            let starts_else = |k: usize| {
+                body_lines[k]
+                    .1
+                    .trim()
+                    .strip_prefix("else")
+                    .is_some_and(|rest| {
+                        !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                    })
+            };
             let mut depth = 0i32;
-            for ch in raw.chars() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => depth -= 1,
-                    _ => {}
-                }
-            }
-            let mut j = i + 1;
-            while j < body_lines.len() && depth > 0 {
-                let (_, jr) = &body_lines[j];
-                for ch in jr.chars() {
-                    match ch {
-                        '{' => depth += 1,
-                        '}' => depth -= 1,
-                        _ => {}
+            let mut j = i;
+            loop {
+                while j < body_lines.len() {
+                    for ch in body_lines[j].1.chars() {
+                        match ch {
+                            '{' => depth += 1,
+                            '}' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    j += 1;
+                    if depth <= 0 {
+                        break;
                     }
                 }
-                j += 1;
+                let next = (j..body_lines.len()).find(|&k| {
+                    let t = body_lines[k].1.trim();
+                    !t.is_empty() && !t.starts_with("//")
+                });
+                match next {
+                    Some(k) if starts_else(k) => j = k,
+                    _ => break,
+                }
             }
             out.extend(parse_if_statement(&body_lines[i..j]));
             i = j;
@@ -3955,8 +3972,9 @@ fn parse_block(body_lines: &[(u32, String)]) -> Vec<Stmt> {
 /// its braces, and every piece keeps its source line, so a body that
 /// shares a line with its braces (`if c { x = 1u32; }`) parses the same
 /// as one on lines of its own; a body whose closing brace is not in
-/// `lines` runs to the last line.  An `else if` parses as an `else`
-/// holding the nested `if`.
+/// `lines` runs to the last line.  Blank space and `//` comments may
+/// separate a `}` from the `else` after it.  An `else if` parses as an
+/// `else` holding the nested `if`.
 fn parse_if_statement(lines: &[(u32, String)]) -> Option<Stmt> {
     let line = lines.first()?.0;
     let text = lines
@@ -3994,7 +4012,10 @@ fn parse_if_statement(lines: &[(u32, String)]) -> Option<Stmt> {
     let open = cond_at + text[cond_at..].find('{')?;
     let close = block_end(open);
     let then_body = parse_block(&lines_of(open + 1, close));
-    let after = text.get(close + 1..).unwrap_or("").trim_start();
+    let mut after = text.get(close + 1..).unwrap_or("").trim_start();
+    while let Some(comment) = after.strip_prefix("//") {
+        after = comment.find('\n').map_or("", |n| comment[n..].trim_start());
+    }
     let else_body = match after.strip_prefix("else") {
         Some(rest) => {
             let rest = rest.trim_start();
