@@ -349,6 +349,22 @@ function main:
     );
 }
 
+/// `field` and `group` literals are accepted too (`5field`, `3group`):
+/// the `i` in `field` and the `u` in `group` do not start an integer
+/// type suffix.
+#[test]
+fn replay_accepts_field_and_group_input_literals() {
+    let program = "program lits.aleo;
+
+function main:
+    input r0 as field.public;
+    input r1 as group.public;
+    output r0 as field.public;
+";
+    let doc = replay(program, "main", &["5field", "3group"]);
+    assert_eq!(register_values(&doc), regs(&[("r0", 5), ("r1", 3)]));
+}
+
 /// An integer suffix without its bit width (`10u`, `3i`) is not an Aleo
 /// literal, and the replay rejects it.
 #[test]

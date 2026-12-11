@@ -192,17 +192,22 @@ fn parse_input_value(input: &str) -> Result<i64> {
 
     // Strip Aleo type suffix if present (e.g. "10u32" -> "10", "-5i64" -> "-5").
     // Type suffixes match the pattern: [ui](8|16|32|64|128) or "field", "scalar", etc.
-    let numeric = if let Some(pos) = trimmed.rfind(['u', 'i']) {
+    let int_prefix = trimmed.rfind(['u', 'i']).and_then(|pos| {
         // Check if everything after 'u'/'i' is digits (a type suffix).
         let suffix = &trimmed[pos + 1..];
         let prefix = &trimmed[..pos];
         if !prefix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) && !suffix.is_empty() {
-            prefix
+            Some(prefix)
         } else {
-            trimmed
+            None
         }
+    });
+    let numeric = if let Some(prefix) = int_prefix {
+        prefix
     } else {
-        // Also handle "field", "scalar", "group" suffixes.
+        // Also handle "field", "scalar", "group" suffixes. This runs whenever
+        // there is no integer type suffix, even when a 'u' or 'i' was found:
+        // "field" contains an 'i' and "group" a 'u'.
         let suffixes = ["field", "scalar", "group"];
         let mut result = trimmed;
         for s in &suffixes {
