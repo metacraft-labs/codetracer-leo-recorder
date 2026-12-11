@@ -3095,6 +3095,17 @@ enum Stmt {
         body: Vec<Stmt>,
         line: u32,
     },
+    /// A statement-level `if`: `then_body` runs when `cond` holds,
+    /// `else_body` when it does not, and neither when the evaluator
+    /// cannot decide `cond` (`if_condition_holds`).  An `else if` is an
+    /// `else_body` holding one nested `If`; with no `else`, `else_body`
+    /// is empty.
+    If {
+        cond: String,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        line: u32,
+    },
     Return {
         expr: String,
         line: u32,
@@ -3696,7 +3707,8 @@ fn split_top_level_commas(text: &str) -> Vec<String> {
 ///   - `name = expr;`
 ///   - `assert(expr);` / `assert_eq(a, b);`
 ///   - `for var: T in lo..hi { ... }`  (single-line header; body parsed recursively)
-///   - `return expr;`
+///   - `if cond { ... } else if cond { ... } else { ... }`  (bodies parsed recursively)
+///   - `return expr;` / `return;`
 ///
 /// `body_lines` is a slice of `(1-based line number, raw source line)`
 /// pairs covering the entire function body, brace-trimmed.
@@ -3784,30 +3796,49 @@ fn parse_block(body_lines: &[(u32, String)]) -> Vec<Stmt> {
             continue;
         }
 
-        // `if cond { ... } else { ... }` block as a statement -- not
-        // supported as a statement, only as an expression in `let` RHS.
-        // Skip the brace-balanced body so we don't mis-parse its contents.
+        // `if cond { ... } else if cond { ... } else { ... }` as a
+        // statement (the `if` expression on a `let` right-hand side is
+        // parsed with the `let`).  Its lines run to the one where its
+        // braces balance, and on through each `else` that starts a later
+        // line, past blank and comment lines (`}` then `else {`).  When
+        // its closing brace shares a line with an enclosing block's
+        // (`} }`), they run to the end of the body.
         if trimmed.starts_with("if ") {
+            let starts_else = |k: usize| {
+                body_lines[k]
+                    .1
+                    .trim()
+                    .strip_prefix("else")
+                    .is_some_and(|rest| {
+                        !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                    })
+            };
             let mut depth = 0i32;
-            for ch in raw.chars() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => depth -= 1,
-                    _ => {}
-                }
-            }
-            let mut j = i + 1;
-            while j < body_lines.len() && depth > 0 {
-                let (_, jr) = &body_lines[j];
-                for ch in jr.chars() {
-                    match ch {
-                        '{' => depth += 1,
-                        '}' => depth -= 1,
-                        _ => {}
+            let mut j = i;
+            loop {
+                while j < body_lines.len() {
+                    for ch in body_lines[j].1.chars() {
+                        match ch {
+                            '{' => depth += 1,
+                            '}' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    j += 1;
+                    if depth <= 0 {
+                        break;
                     }
                 }
-                j += 1;
+                let next = (j..body_lines.len()).find(|&k| {
+                    let t = body_lines[k].1.trim();
+                    !t.is_empty() && !t.starts_with("//")
+                });
+                match next {
+                    Some(k) if starts_else(k) => j = k,
+                    _ => break,
+                }
             }
+            out.extend(parse_if_statement(&body_lines[i..j]));
             i = j;
             continue;
         }
@@ -3888,8 +3919,13 @@ fn parse_block(body_lines: &[(u32, String)]) -> Vec<Stmt> {
             continue;
         }
 
-        // `return expr;`
-        if let Some(rest) = trimmed.strip_prefix("return ") {
+        // `return expr;`, or a bare `return;` in a function without an
+        // output.
+        let return_expr = match trimmed.strip_prefix("return") {
+            Some(rest) if rest.trim_start().starts_with(';') => Some(""),
+            _ => trimmed.strip_prefix("return "),
+        };
+        if let Some(rest) = return_expr {
             let expr = rest.trim().trim_end_matches(';').trim().to_string();
             out.push(Stmt::Return {
                 expr,
@@ -3936,6 +3972,77 @@ fn parse_block(body_lines: &[(u32, String)]) -> Vec<Stmt> {
         i += 1;
     }
     out
+}
+
+/// Parse a statement-level `if` from its lines: the `if` header through
+/// the line that closes its last branch.  Each branch body is cut out at
+/// its braces, and every piece keeps its source line, so a body that
+/// shares a line with its braces (`if c { x = 1u32; }`) parses the same
+/// as one on lines of its own; a body whose closing brace is not in
+/// `lines` runs to the last line.  Blank space and `//` comments may
+/// separate a `}` from the `else` after it.  An `else if` parses as an
+/// `else` holding the nested `if`.
+fn parse_if_statement(lines: &[(u32, String)]) -> Option<Stmt> {
+    let line = lines.first()?.0;
+    let text = lines
+        .iter()
+        .map(|(_, l)| l.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // `text[from..to]` as `(line, text)` pairs, one per source line.
+    let lines_of = |from: usize, to: usize| -> Vec<(u32, String)> {
+        let first = text[..from].matches('\n').count();
+        text[from..to]
+            .split('\n')
+            .zip(&lines[first..])
+            .map(|(piece, (n, _))| (*n, piece.to_string()))
+            .collect()
+    };
+    // The `}` matching the `{` at `open`, or the end of `text`.
+    let block_end = |open: usize| -> usize {
+        let mut depth = 0i32;
+        for (k, ch) in text[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return open + k;
+                    }
+                }
+                _ => {}
+            }
+        }
+        text.len()
+    };
+    let cond_at = text.find("if ")? + "if ".len();
+    let open = cond_at + text[cond_at..].find('{')?;
+    let close = block_end(open);
+    let then_body = parse_block(&lines_of(open + 1, close));
+    let mut after = text.get(close + 1..).unwrap_or("").trim_start();
+    while let Some(comment) = after.strip_prefix("//") {
+        after = comment.find('\n').map_or("", |n| comment[n..].trim_start());
+    }
+    let else_body = match after.strip_prefix("else") {
+        Some(rest) => {
+            let rest = rest.trim_start();
+            let rest_at = text.len() - rest.len();
+            if rest.starts_with("if ") {
+                parse_block(&lines_of(rest_at, text.len()))
+            } else if rest.starts_with('{') {
+                parse_block(&lines_of(rest_at + 1, block_end(rest_at)))
+            } else {
+                Vec::new()
+            }
+        }
+        None => Vec::new(),
+    };
+    Some(Stmt::If {
+        cond: text[cond_at..open].trim().to_string(),
+        then_body,
+        else_body,
+        line,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4040,6 +4147,7 @@ fn execute_leo_function(prog: &LeoProgram, func: &LeoFunc, args: &[(String, Valu
     let mut io_events: Vec<EmittedIoEvent> = Vec::new();
     let mut return_value: Value = Value::Unknown;
     let mut aborted = false;
+    let mut returned = false;
 
     execute_block(
         prog,
@@ -4051,6 +4159,7 @@ fn execute_leo_function(prog: &LeoProgram, func: &LeoFunc, args: &[(String, Valu
         &mut io_events,
         &mut return_value,
         &mut aborted,
+        &mut returned,
     );
 
     // Per-iteration / per-assignment values are already preserved in
@@ -4073,6 +4182,9 @@ fn execute_leo_function(prog: &LeoProgram, func: &LeoFunc, args: &[(String, Valu
     }
 }
 
+/// Run the statements of `block` in order, stopping once the function
+/// aborts (`*aborted`) or a `return` runs (`*returned`); a `return` in a
+/// nested block ends the enclosing blocks as well.
 #[allow(clippy::too_many_arguments)]
 fn execute_block(
     prog: &LeoProgram,
@@ -4084,9 +4196,10 @@ fn execute_block(
     io_events: &mut Vec<EmittedIoEvent>,
     return_value: &mut Value,
     aborted: &mut bool,
+    returned: &mut bool,
 ) {
     for stmt in block {
-        if *aborted {
+        if *aborted || *returned {
             return;
         }
         match stmt {
@@ -4235,7 +4348,7 @@ fn execute_block(
                 line,
             } => {
                 for i in *lo..*hi {
-                    if *aborted {
+                    if *aborted || *returned {
                         return;
                     }
                     let iv = Value::Int(i, type_name.clone());
@@ -4256,8 +4369,55 @@ fn execute_block(
                         io_events,
                         return_value,
                         aborted,
+                        returned,
                     );
                 }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                line,
+            } => {
+                // The condition is evaluated like an expression statement,
+                // so its IO events land on the `if` line, ahead of the
+                // branch, and an abort in it ends the function.  When the
+                // evaluator cannot decide it, neither branch runs.
+                let io_count_before = io_events.len();
+                let sub_count_before = sub_calls.len();
+                let binding_idx = bindings.len();
+                let holds = if_condition_holds(prog, env, cond, sub_calls, io_events, binding_idx);
+                for e in &mut io_events[io_count_before..] {
+                    e.after_binding = binding_idx;
+                    e.line = Some(*line);
+                }
+                let sub_aborted = sub_calls[sub_count_before..]
+                    .iter()
+                    .any(|sc| sc.trace.aborted);
+                let abort_emitted = io_events[io_count_before..]
+                    .iter()
+                    .any(|e| e.metadata == "LeoFinalizeAbort");
+                if sub_aborted || abort_emitted {
+                    *aborted = true;
+                    return;
+                }
+                let branch = match holds {
+                    Some(true) => then_body,
+                    Some(false) => else_body,
+                    None => continue,
+                };
+                execute_block(
+                    prog,
+                    branch,
+                    env,
+                    bindings,
+                    sub_calls,
+                    asserts,
+                    io_events,
+                    return_value,
+                    aborted,
+                    returned,
+                );
             }
             Stmt::Return { expr, .. } => {
                 let sub_count_before = sub_calls.len();
@@ -4270,6 +4430,7 @@ fn execute_block(
                     return;
                 }
                 *return_value = value;
+                *returned = true;
                 return;
             }
             Stmt::ExprStmt { text, line } => {
@@ -4410,7 +4571,7 @@ fn eval_expr(
     }
 
     // Top-level binary comparisons (lowest precedence after ternary).
-    for op in &["==", "!=", "<=", ">=", "<", ">"] {
+    for op in COMPARISON_OPS {
         if let Some(pos) = find_top_level_substr(expr, op) {
             let lhs = eval_expr(prog, env, &expr[..pos], sub_calls, io_events, after_binding);
             let rhs = eval_expr(
@@ -4421,18 +4582,7 @@ fn eval_expr(
                 io_events,
                 after_binding,
             );
-            let li = lhs.as_int();
-            let ri = rhs.as_int();
-            let r = match *op {
-                "==" => li == ri,
-                "!=" => li != ri,
-                "<=" => li <= ri,
-                ">=" => li >= ri,
-                "<" => li < ri,
-                ">" => li > ri,
-                _ => false,
-            };
-            return Value::Bool(r);
+            return Value::Bool(compare_ints(op, lhs.as_int(), rhs.as_int()));
         }
     }
 
@@ -4751,6 +4901,80 @@ fn eval_expr(
     }
 
     Value::Unknown
+}
+
+/// The comparison operators, in the order `eval_expr` looks for them.
+const COMPARISON_OPS: [&str; 6] = ["==", "!=", "<=", ">=", "<", ">"];
+
+/// `l op r` for a comparison operator `op` from `COMPARISON_OPS`.
+fn compare_ints(op: &str, l: i64, r: i64) -> bool {
+    match op {
+        "==" => l == r,
+        "!=" => l != r,
+        "<=" => l <= r,
+        ">=" => l >= r,
+        "<" => l < r,
+        ">" => l > r,
+        _ => false,
+    }
+}
+
+/// Whether the condition of a statement-level `if` holds, or `None` when
+/// the evaluator cannot decide it as Leo does; the `if` then runs neither
+/// branch rather than one that Leo may not take.  `eval_expr` implements
+/// no logical, bitwise or shift operator and no `**`, so a condition that
+/// uses one is not evaluated at all.  It compares values other than
+/// integers and `bool`s (addresses, structs, values it could not compute)
+/// as 0, so such a comparison is not decided either, nor is a condition
+/// that does not evaluate to a `bool`.
+fn if_condition_holds(
+    prog: &LeoProgram,
+    env: &EvalEnv,
+    cond: &str,
+    sub_calls: &mut Vec<SubCall>,
+    io_events: &mut Vec<EmittedIoEvent>,
+    after_binding: usize,
+) -> Option<bool> {
+    let mut cond = cond.trim();
+    while matched_outer_parens(cond) {
+        cond = cond[1..cond.len() - 1].trim();
+    }
+    let unimplemented_operator = cond.chars().any(|c| matches!(c, '&' | '|' | '^'))
+        || ["<<", ">>", "**"].iter().any(|op| cond.contains(op))
+        || cond
+            .match_indices('!')
+            .any(|(at, _)| !cond[at + 1..].starts_with('='));
+    if unimplemented_operator {
+        return None;
+    }
+    // `eval_expr` takes a top-level ternary apart before any comparison.
+    let comparison = match find_top_level_char(cond, '?') {
+        Some(_) => None,
+        None => COMPARISON_OPS
+            .iter()
+            .find_map(|&op| find_top_level_substr(cond, op).map(|at| (at, op))),
+    };
+    let Some((at, op)) = comparison else {
+        return match eval_expr(prog, env, cond, sub_calls, io_events, after_binding) {
+            Value::Bool(b) => Some(b),
+            _ => None,
+        };
+    };
+    let lhs = eval_expr(prog, env, &cond[..at], sub_calls, io_events, after_binding);
+    let rhs = eval_expr(
+        prog,
+        env,
+        &cond[at + op.len()..],
+        sub_calls,
+        io_events,
+        after_binding,
+    );
+    match (&lhs, &rhs) {
+        (Value::Int(..) | Value::Bool(_), Value::Int(..) | Value::Bool(_)) => {
+            Some(compare_ints(op, lhs.as_int(), rhs.as_int()))
+        }
+        _ => None,
+    }
 }
 
 fn value_truthy(v: &Value) -> bool {
@@ -5510,6 +5734,16 @@ fn collect_callees(prog: &LeoProgram, block: &[Stmt], out: &mut Vec<String>) {
                 collect_callees_in_expr(prog, expr, out);
             }
             Stmt::For { body, .. } => collect_callees(prog, body, out),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_callees_in_expr(prog, cond, out);
+                collect_callees(prog, then_body, out);
+                collect_callees(prog, else_body, out);
+            }
             Stmt::Assert { text, .. } | Stmt::ExprStmt { text, .. } => {
                 collect_callees_in_expr(prog, text, out);
             }
@@ -5520,16 +5754,17 @@ fn collect_callees(prog: &LeoProgram, block: &[Stmt], out: &mut Vec<String>) {
 fn collect_callees_in_expr(prog: &LeoProgram, expr: &str, out: &mut Vec<String>) {
     // Find every identifier directly followed by `(` and consider it a
     // call site.  Names that aren't in the program are filtered.
+    // Step by whole characters, not bytes: a non-ASCII character (in a
+    // trailing comment, say) spans several bytes, and slicing `expr` at a
+    // byte inside one panics.
     let bytes = expr.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
+    while let Some(c) = expr[i..].chars().next() {
         if c.is_alphabetic() || c == '_' {
             let start = i;
-            while i < bytes.len() {
-                let cc = bytes[i] as char;
+            while let Some(cc) = expr[i..].chars().next() {
                 if cc.is_alphanumeric() || cc == '_' {
-                    i += 1;
+                    i += cc.len_utf8();
                 } else {
                     break;
                 }
@@ -5544,7 +5779,7 @@ fn collect_callees_in_expr(prog: &LeoProgram, expr: &str, out: &mut Vec<String>)
                 out.push(name.to_string());
             }
         } else {
-            i += 1;
+            i += c.len_utf8();
         }
     }
 }
@@ -6327,6 +6562,35 @@ finalize transfer:
         assert_eq!(trace.io_events[1].text, "vault[7] = 8");
         assert_eq!(trace.io_events[1].after_binding, 2);
         assert!(trace.io_events[1].line.is_some());
+    }
+
+    /// The first `return` that runs ends the function, even from an `if`
+    /// in a loop body (which Leo itself rejects): the loop runs no further
+    /// iterations, and the statements after it do not run.
+    #[test]
+    fn test_return_in_loop_body_ends_the_function() {
+        let source = r#"program t.aleo {
+    function first_odd() -> u32 {
+        for i: u32 in 0u32..4u32 {
+            if i % 2u32 == 1u32 {
+                return i;
+            }
+        }
+        return 0u32;
+    }
+}"#;
+        let prog = parse_leo_program(source);
+        let func = prog.by_name.get("first_odd").expect("first_odd func");
+        let trace = execute_leo_function(&prog, func, &[]);
+        assert!(!trace.aborted);
+        assert_eq!(trace.return_value.as_int(), 1);
+        let iterations: Vec<i64> = trace
+            .bindings
+            .iter()
+            .filter(|b| b.name == "i")
+            .map(|b| b.value.as_int())
+            .collect();
+        assert_eq!(iterations, vec![0, 1]);
     }
 
     #[test]
