@@ -4258,6 +4258,28 @@ fn call_exit_ints(doc: &serde_json::Value, function: &str) -> Vec<i64> {
         .collect()
 }
 
+/// A `return` inside a statement-level `if` ends the function, with a
+/// value or without one: `pick(0)` returns 1 and never binds `y`, and
+/// `bump(0)` never binds `z`.  Before, the `return` ended only the `if`
+/// body, so `pick` went on to bind `y = 10` and return it, and a bare
+/// `return;` did nothing.
+#[test]
+fn test_return_inside_if_ends_the_function() {
+    let (doc, source_path) = record_and_dump_full(
+        "test_return_inside_if_ends_the_function",
+        "if_return_test.leo",
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_eq!(named_var_values(&doc, "y"), Vec::<serde_json::Value>::new());
+    assert_eq!(named_var_values(&doc, "z"), Vec::<serde_json::Value>::new());
+    // No step on the `let` line after either `if` (10 in pick, 16 in bump).
+    let pick_lines = function_step_lines(&doc, "pick");
+    assert!(!pick_lines.contains(&10), "pick steps: {pick_lines:?}");
+    let bump_lines = function_step_lines(&doc, "bump");
+    assert!(!bump_lines.contains(&16), "bump steps: {bump_lines:?}");
+    assert_eq!(call_exit_ints(&doc, "pick"), vec![1]);
+}
+
 /// A valid program with non-ASCII text in a comment after a statement in
 /// an `if` body records like any other: `record` exits 0 and writes the
 /// trace.  The call-site scan behind `reachable_functions` walks `if`

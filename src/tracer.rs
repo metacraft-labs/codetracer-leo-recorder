@@ -3706,7 +3706,7 @@ fn split_top_level_commas(text: &str) -> Vec<String> {
 ///   - `assert(expr);` / `assert_eq(a, b);`
 ///   - `for var: T in lo..hi { ... }`  (single-line header; body parsed recursively)
 ///   - `if cond { ... } else if cond { ... } else { ... }`  (bodies parsed recursively)
-///   - `return expr;`
+///   - `return expr;` / `return;`
 ///
 /// `body_lines` is a slice of `(1-based line number, raw source line)`
 /// pairs covering the entire function body, brace-trimmed.
@@ -3917,8 +3917,13 @@ fn parse_block(body_lines: &[(u32, String)]) -> Vec<Stmt> {
             continue;
         }
 
-        // `return expr;`
-        if let Some(rest) = trimmed.strip_prefix("return ") {
+        // `return expr;`, or a bare `return;` in a function without an
+        // output.
+        let return_expr = match trimmed.strip_prefix("return") {
+            Some(rest) if rest.trim_start().starts_with(';') => Some(""),
+            _ => trimmed.strip_prefix("return "),
+        };
+        if let Some(rest) = return_expr {
             let expr = rest.trim().trim_end_matches(';').trim().to_string();
             out.push(Stmt::Return {
                 expr,
@@ -4140,6 +4145,7 @@ fn execute_leo_function(prog: &LeoProgram, func: &LeoFunc, args: &[(String, Valu
     let mut io_events: Vec<EmittedIoEvent> = Vec::new();
     let mut return_value: Value = Value::Unknown;
     let mut aborted = false;
+    let mut returned = false;
 
     execute_block(
         prog,
@@ -4151,6 +4157,7 @@ fn execute_leo_function(prog: &LeoProgram, func: &LeoFunc, args: &[(String, Valu
         &mut io_events,
         &mut return_value,
         &mut aborted,
+        &mut returned,
     );
 
     // Per-iteration / per-assignment values are already preserved in
@@ -4173,6 +4180,9 @@ fn execute_leo_function(prog: &LeoProgram, func: &LeoFunc, args: &[(String, Valu
     }
 }
 
+/// Run the statements of `block` in order, stopping once the function
+/// aborts (`*aborted`) or a `return` runs (`*returned`); a `return` in a
+/// nested block ends the enclosing blocks as well.
 #[allow(clippy::too_many_arguments)]
 fn execute_block(
     prog: &LeoProgram,
@@ -4184,9 +4194,10 @@ fn execute_block(
     io_events: &mut Vec<EmittedIoEvent>,
     return_value: &mut Value,
     aborted: &mut bool,
+    returned: &mut bool,
 ) {
     for stmt in block {
-        if *aborted {
+        if *aborted || *returned {
             return;
         }
         match stmt {
@@ -4335,7 +4346,7 @@ fn execute_block(
                 line,
             } => {
                 for i in *lo..*hi {
-                    if *aborted {
+                    if *aborted || *returned {
                         return;
                     }
                     let iv = Value::Int(i, type_name.clone());
@@ -4356,6 +4367,7 @@ fn execute_block(
                         io_events,
                         return_value,
                         aborted,
+                        returned,
                     );
                 }
             }
@@ -4401,6 +4413,7 @@ fn execute_block(
                     io_events,
                     return_value,
                     aborted,
+                    returned,
                 );
             }
             Stmt::Return { expr, .. } => {
@@ -4414,6 +4427,7 @@ fn execute_block(
                     return;
                 }
                 *return_value = value;
+                *returned = true;
                 return;
             }
             Stmt::ExprStmt { text, line } => {
@@ -6482,6 +6496,35 @@ finalize transfer:
         assert_eq!(trace.io_events[1].text, "vault[7] = 8");
         assert_eq!(trace.io_events[1].after_binding, 2);
         assert!(trace.io_events[1].line.is_some());
+    }
+
+    /// The first `return` that runs ends the function, even from an `if`
+    /// in a loop body (which Leo itself rejects): the loop runs no further
+    /// iterations, and the statements after it do not run.
+    #[test]
+    fn test_return_in_loop_body_ends_the_function() {
+        let source = r#"program t.aleo {
+    function first_odd() -> u32 {
+        for i: u32 in 0u32..4u32 {
+            if i % 2u32 == 1u32 {
+                return i;
+            }
+        }
+        return 0u32;
+    }
+}"#;
+        let prog = parse_leo_program(source);
+        let func = prog.by_name.get("first_odd").expect("first_odd func");
+        let trace = execute_leo_function(&prog, func, &[]);
+        assert!(!trace.aborted);
+        assert_eq!(trace.return_value.as_int(), 1);
+        let iterations: Vec<i64> = trace
+            .bindings
+            .iter()
+            .filter(|b| b.name == "i")
+            .map(|b| b.value.as_int())
+            .collect();
+        assert_eq!(iterations, vec![0, 1]);
     }
 
     #[test]
