@@ -290,6 +290,11 @@ fn parse_leo_function_info(source: &str) -> Vec<LeoFunctionInfo> {
             }
         }
 
+        // A body that opens and closes on the definition line
+        // (`function one() -> u32 { return 1u32; }`) ends there, and the
+        // next definition can start on the next line.
+        let one_line_body = body_started && brace_depth <= 0;
+
         let mut j = i + 1;
         while j < lines.len() && (brace_depth > 0 || !body_started) {
             let body_line = lines[j].trim();
@@ -323,7 +328,7 @@ fn parse_leo_function_info(source: &str) -> Vec<LeoFunctionInfo> {
             functions.push(LeoFunctionInfo { name, bindings });
         }
 
-        i = j + 1;
+        i = if one_line_body { i + 1 } else { j + 1 };
     }
 
     functions

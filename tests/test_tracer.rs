@@ -4106,6 +4106,26 @@ fn test_oneliner_fn_test_does_not_swallow_main() {
     assert_eq!(observed_int_vars(&doc), vec![("a".to_string(), 7)]);
 }
 
+/// A function written on one line ends on that line: `transition main`,
+/// declared on the very next line, is parsed and runs, and the one-line
+/// body is the function's body (`one()` returns 1).
+#[test]
+fn test_oneliner_fn_adjacent_test_parses_main_and_the_one_line_body() {
+    let (doc, source_path) = record_and_dump_full(
+        "test_oneliner_fn_adjacent_test_parses_main_and_the_one_line_body",
+        "oneliner_fn_adjacent_test.leo",
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_eq!(
+        observed_int_vars(&doc),
+        vec![("a".to_string(), 7), ("b".to_string(), 1)]
+    );
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>".to_string(), "one".to_string()]
+    );
+}
+
 #[test]
 fn test_indexed_call_arg_test_splits_args_after_index() {
     let (doc, _src) = record_and_dump_full(
