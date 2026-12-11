@@ -3095,9 +3095,11 @@ enum Stmt {
         body: Vec<Stmt>,
         line: u32,
     },
-    /// A statement-level `if`: `then_body` runs when `cond` holds, and
-    /// `else_body` when it does not.  An `else if` is an `else_body`
-    /// holding one nested `If`; with no `else`, `else_body` is empty.
+    /// A statement-level `if`: `then_body` runs when `cond` holds,
+    /// `else_body` when it does not, and neither when the evaluator
+    /// cannot decide `cond` (`if_condition_holds`).  An `else if` is an
+    /// `else_body` holding one nested `If`; with no `else`, `else_body`
+    /// is empty.
     If {
         cond: String,
         then_body: Vec<Stmt>,
@@ -4379,11 +4381,12 @@ fn execute_block(
             } => {
                 // The condition is evaluated like an expression statement,
                 // so its IO events land on the `if` line, ahead of the
-                // branch, and an abort in it ends the function.
+                // branch, and an abort in it ends the function.  When the
+                // evaluator cannot decide it, neither branch runs.
                 let io_count_before = io_events.len();
                 let sub_count_before = sub_calls.len();
                 let binding_idx = bindings.len();
-                let cv = eval_expr(prog, env, cond, sub_calls, io_events, binding_idx);
+                let holds = if_condition_holds(prog, env, cond, sub_calls, io_events, binding_idx);
                 for e in &mut io_events[io_count_before..] {
                     e.after_binding = binding_idx;
                     e.line = Some(*line);
@@ -4398,10 +4401,10 @@ fn execute_block(
                     *aborted = true;
                     return;
                 }
-                let branch = if value_truthy(&cv) {
-                    then_body
-                } else {
-                    else_body
+                let branch = match holds {
+                    Some(true) => then_body,
+                    Some(false) => else_body,
+                    None => continue,
                 };
                 execute_block(
                     prog,
@@ -4568,7 +4571,7 @@ fn eval_expr(
     }
 
     // Top-level binary comparisons (lowest precedence after ternary).
-    for op in &["==", "!=", "<=", ">=", "<", ">"] {
+    for op in COMPARISON_OPS {
         if let Some(pos) = find_top_level_substr(expr, op) {
             let lhs = eval_expr(prog, env, &expr[..pos], sub_calls, io_events, after_binding);
             let rhs = eval_expr(
@@ -4579,18 +4582,7 @@ fn eval_expr(
                 io_events,
                 after_binding,
             );
-            let li = lhs.as_int();
-            let ri = rhs.as_int();
-            let r = match *op {
-                "==" => li == ri,
-                "!=" => li != ri,
-                "<=" => li <= ri,
-                ">=" => li >= ri,
-                "<" => li < ri,
-                ">" => li > ri,
-                _ => false,
-            };
-            return Value::Bool(r);
+            return Value::Bool(compare_ints(op, lhs.as_int(), rhs.as_int()));
         }
     }
 
@@ -4909,6 +4901,80 @@ fn eval_expr(
     }
 
     Value::Unknown
+}
+
+/// The comparison operators, in the order `eval_expr` looks for them.
+const COMPARISON_OPS: [&str; 6] = ["==", "!=", "<=", ">=", "<", ">"];
+
+/// `l op r` for a comparison operator `op` from `COMPARISON_OPS`.
+fn compare_ints(op: &str, l: i64, r: i64) -> bool {
+    match op {
+        "==" => l == r,
+        "!=" => l != r,
+        "<=" => l <= r,
+        ">=" => l >= r,
+        "<" => l < r,
+        ">" => l > r,
+        _ => false,
+    }
+}
+
+/// Whether the condition of a statement-level `if` holds, or `None` when
+/// the evaluator cannot decide it as Leo does; the `if` then runs neither
+/// branch rather than one that Leo may not take.  `eval_expr` implements
+/// no logical, bitwise or shift operator and no `**`, so a condition that
+/// uses one is not evaluated at all.  It compares values other than
+/// integers and `bool`s (addresses, structs, values it could not compute)
+/// as 0, so such a comparison is not decided either, nor is a condition
+/// that does not evaluate to a `bool`.
+fn if_condition_holds(
+    prog: &LeoProgram,
+    env: &EvalEnv,
+    cond: &str,
+    sub_calls: &mut Vec<SubCall>,
+    io_events: &mut Vec<EmittedIoEvent>,
+    after_binding: usize,
+) -> Option<bool> {
+    let mut cond = cond.trim();
+    while matched_outer_parens(cond) {
+        cond = cond[1..cond.len() - 1].trim();
+    }
+    let unimplemented_operator = cond.chars().any(|c| matches!(c, '&' | '|' | '^'))
+        || ["<<", ">>", "**"].iter().any(|op| cond.contains(op))
+        || cond
+            .match_indices('!')
+            .any(|(at, _)| !cond[at + 1..].starts_with('='));
+    if unimplemented_operator {
+        return None;
+    }
+    // `eval_expr` takes a top-level ternary apart before any comparison.
+    let comparison = match find_top_level_char(cond, '?') {
+        Some(_) => None,
+        None => COMPARISON_OPS
+            .iter()
+            .find_map(|&op| find_top_level_substr(cond, op).map(|at| (at, op))),
+    };
+    let Some((at, op)) = comparison else {
+        return match eval_expr(prog, env, cond, sub_calls, io_events, after_binding) {
+            Value::Bool(b) => Some(b),
+            _ => None,
+        };
+    };
+    let lhs = eval_expr(prog, env, &cond[..at], sub_calls, io_events, after_binding);
+    let rhs = eval_expr(
+        prog,
+        env,
+        &cond[at + op.len()..],
+        sub_calls,
+        io_events,
+        after_binding,
+    );
+    match (&lhs, &rhs) {
+        (Value::Int(..) | Value::Bool(_), Value::Int(..) | Value::Bool(_)) => {
+            Some(compare_ints(op, lhs.as_int(), rhs.as_int()))
+        }
+        _ => None,
+    }
 }
 
 fn value_truthy(v: &Value) -> bool {

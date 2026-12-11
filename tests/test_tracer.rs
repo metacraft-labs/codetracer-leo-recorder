@@ -4228,6 +4228,21 @@ fn test_statement_level_if_runs_the_selected_branch() {
     assert_eq!(compute_returns, vec![11]);
 }
 
+/// The Int values recorded under `name`, in emission order.
+fn named_var_ints(doc: &serde_json::Value, name: &str) -> Vec<i64> {
+    named_var_values(doc, name)
+        .iter()
+        .map(|v| {
+            assert_eq!(
+                v["kind"].as_str(),
+                Some("Int"),
+                "`{name}` must decode as Int; got {v}"
+            );
+            v["i"].as_i64().expect("Int.i")
+        })
+        .collect()
+}
+
 /// The source line of each step in `function`, in emission order.
 fn function_step_lines(doc: &serde_json::Value, function: &str) -> Vec<i64> {
     doc["events"]
@@ -4256,6 +4271,43 @@ fn call_exit_ints(doc: &serde_json::Value, function: &str) -> Vec<i64> {
             rv["i"].as_i64().expect("return value Int.i")
         })
         .collect()
+}
+
+/// A statement-level `if` whose condition the evaluator cannot decide as
+/// Leo does runs neither branch, so it never runs one that Leo does not
+/// take.  `eval_expr` implements no logical, bitwise or shift operator and
+/// no `**`, compares addresses as 0, and has no `add` or `gt` method;
+/// before, it found every condition in `compute` (but the last) and in
+/// `from_zero_address` true, and took the `else` of each `if` in
+/// `negated`.  The conditions it does decide still select a branch.
+#[test]
+fn test_if_condition_the_evaluator_cannot_decide_runs_neither_branch() {
+    let (doc, source_path) = record_and_dump_full(
+        "test_if_condition_the_evaluator_cannot_decide_runs_neither_branch",
+        "if_condition_test.leo",
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    // Only the initial bindings: no branch that changes `acc`, `hits` or
+    // `wrong` ran.
+    assert_eq!(named_var_ints(&doc, "acc"), vec![0]);
+    assert_eq!(named_var_ints(&doc, "hits"), vec![0]);
+    assert_eq!(named_var_ints(&doc, "wrong"), vec![0]);
+    // `x != y` and `(x > y)` hold.
+    assert_eq!(named_var_ints(&doc, "taken"), vec![0, 1, 2]);
+}
+
+/// RECORDER BUG: Leo takes the `then` branch of each `if` in `negated`
+/// (`done` is false, x = 5 and y = 0), so `right` becomes 1, 2, then 3.
+/// The evaluator has no `!` and no `gt`, so it runs neither branch and
+/// `right` stays 0.
+#[test]
+#[ignore = "RECORDER BUG: the evaluator has no `!` or `gt`, so neither branch runs"]
+fn test_if_condition_negation_and_method_take_the_then_branch() {
+    let (doc, _source_path) = record_and_dump_full(
+        "test_if_condition_negation_and_method_take_the_then_branch",
+        "if_condition_test.leo",
+    );
+    assert_eq!(named_var_ints(&doc, "right"), vec![0, 1, 2, 3]);
 }
 
 /// A `return` inside a statement-level `if` ends the function, with a
