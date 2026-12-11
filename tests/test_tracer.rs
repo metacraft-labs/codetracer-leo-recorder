@@ -4228,6 +4228,37 @@ fn test_statement_level_if_runs_the_selected_branch() {
     assert_eq!(compute_returns, vec![11]);
 }
 
+/// A valid program with non-ASCII text in a comment after a statement in
+/// an `if` body records like any other: `record` exits 0 and writes the
+/// trace.  The call-site scan behind `reachable_functions` walks `if`
+/// bodies, and it panicked on such text (exit status 101) until it
+/// stepped by whole characters.
+#[test]
+fn test_leo_cli_record_non_ascii_comment_in_if_body() {
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let out_dir = tmp_dir.path().join("cli-traces");
+    let source_path = test_programs_dir().join("if_non_ascii_comment_test.leo");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_codetracer-leo-recorder"))
+        .args([
+            "record",
+            source_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        output.status.success(),
+        "record should succeed on a non-ASCII comment in an if body ({}), stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_valid_ct_file(&out_dir);
+}
+
 #[test]
 fn test_multiline_let_joins_continuation_line() {
     let (doc, source_path) = record_and_dump_full(
