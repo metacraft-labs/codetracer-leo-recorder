@@ -546,7 +546,13 @@ fn execute_function_for_replay(
             } => {
                 let key = resolve_operand(&Operand::Register(*key_reg), &registers);
                 let key_str = key.to_string();
-                let value = mapping_store.get(mapping, &key_str).unwrap_or(0);
+                // Replay only has the mapping state it was given. A missing
+                // key is not evidence that the key is absent on chain.
+                let Some(value) = mapping_store.get(mapping, &key_str) else {
+                    return Err(eyre!(
+                        "get {mapping}[{key_str}]: key is not in the supplied state"
+                    ));
+                };
                 registers.insert(*value_reg, value);
             }
             AleoInstruction::MappingGetOrUse {
