@@ -239,7 +239,11 @@ impl FinalizeTracer {
             } => {
                 let key = resolve_operand(&Operand::Register(*key_reg), registers);
                 let key_str = key.to_string();
-                let value = self.mapping_store.get(mapping, &key_str).unwrap_or(0);
+                // `get` has no default: a missing key aborts the finalize,
+                // the same way a division by zero already does here.
+                let Some(value) = self.mapping_store.get(mapping, &key_str) else {
+                    return Err(eyre!("get {mapping}[{key_str}]: key does not exist"));
+                };
                 registers.insert(*value_reg, value);
             }
             AleoInstruction::MappingGetOrUse {
@@ -566,6 +570,143 @@ finalize compute:
             .filter(|e| matches!(e, FinalizeTraceEvent::Step { .. }))
             .count();
         assert_eq!(step_count, 3);
+    }
+
+    #[test]
+    fn test_finalize_tracer_missing_get_halts_like_division_by_zero() {
+        // `get` of a missing key must stop the function the same way a
+        // division by zero does: the failing instruction's Step is kept,
+        // later instructions are not recorded, and the error names the
+        // mapping and the key. A stored 0 is a real value and must succeed.
+        let missing = [AleoFunction {
+            name: "read_missing".to_string(),
+            is_closure: false,
+            inputs: vec![(0, "u32".to_string())],
+            instructions: vec![
+                AleoInstruction::Add {
+                    src1: Operand::Register(0),
+                    src2: Operand::Literal(1),
+                    dest: 1,
+                },
+                AleoInstruction::MappingGet {
+                    mapping: "balances".to_string(),
+                    key_reg: 0,
+                    value_reg: 2,
+                },
+                AleoInstruction::MappingSet {
+                    mapping: "balances".to_string(),
+                    key_reg: 0,
+                    value_reg: 1,
+                },
+                AleoInstruction::Add {
+                    src1: Operand::Register(2),
+                    src2: Operand::Literal(10),
+                    dest: 3,
+                },
+            ],
+            outputs: vec![3],
+        }];
+        let func_map: HashMap<&str, &AleoFunction> =
+            missing.iter().map(|f| (f.name.as_str(), f)).collect();
+
+        let mut tracer = FinalizeTracer::new();
+        let err = tracer
+            .trace_function(func_map["read_missing"], &func_map, &[7])
+            .expect_err("get of a missing key must fail");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("balances") && msg.contains('7'),
+            "error must name the mapping and the key; got {msg}"
+        );
+
+        let steps: Vec<_> = tracer
+            .events()
+            .iter()
+            .filter_map(|e| match e {
+                FinalizeTraceEvent::Step {
+                    instruction_index,
+                    instruction_text,
+                    ..
+                } => Some((*instruction_index, instruction_text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            vec![(0, "add r0 1 into r1"), (1, "get balances[r0] into r2")],
+            "the get Step is kept and later instructions are not recorded; steps={steps:?}"
+        );
+        assert!(
+            !tracer.events().iter().any(|e| matches!(
+                e,
+                FinalizeTraceEvent::Variable { name, value } if name == "r2" && *value == 0
+            )),
+            "a missing get must not invent the value 0; events={:?}",
+            tracer.events()
+        );
+        assert!(
+            !tracer.mapping_store().contains("balances", "7"),
+            "the set after the failed get must not run"
+        );
+
+        // Division by zero uses the same halt shape: Step kept, Err returned.
+        let div = [AleoFunction {
+            name: "div0".to_string(),
+            is_closure: false,
+            inputs: vec![],
+            instructions: vec![
+                AleoInstruction::Div {
+                    src1: Operand::Literal(10),
+                    src2: Operand::Literal(0),
+                    dest: 0,
+                },
+                AleoInstruction::Add {
+                    src1: Operand::Literal(1),
+                    src2: Operand::Literal(1),
+                    dest: 1,
+                },
+            ],
+            outputs: vec![0],
+        }];
+        let div_map: HashMap<&str, &AleoFunction> =
+            div.iter().map(|f| (f.name.as_str(), f)).collect();
+        let mut div_tracer = FinalizeTracer::new();
+        let div_err = div_tracer
+            .trace_function(div_map["div0"], &div_map, &[])
+            .expect_err("division by zero must fail");
+        assert!(format!("{div_err:#}").contains("division by zero"));
+        let div_steps = div_tracer
+            .events()
+            .iter()
+            .filter(|e| matches!(e, FinalizeTraceEvent::Step { .. }))
+            .count();
+        assert_eq!(
+            div_steps, 1,
+            "later instructions after div-by-zero are not recorded"
+        );
+
+        // A stored 0 is present: get must return 0 and continue.
+        let present_zero = [AleoFunction {
+            name: "read_zero".to_string(),
+            is_closure: false,
+            inputs: vec![(0, "u32".to_string())],
+            instructions: vec![AleoInstruction::MappingGet {
+                mapping: "balances".to_string(),
+                key_reg: 0,
+                value_reg: 1,
+            }],
+            outputs: vec![1],
+        }];
+        let zero_map: HashMap<&str, &AleoFunction> =
+            present_zero.iter().map(|f| (f.name.as_str(), f)).collect();
+        let mut store = MappingStore::new();
+        store.set("balances", "4", 0);
+        let mut zero_tracer = FinalizeTracer::with_mapping_store(store);
+        let zero = zero_tracer
+            .trace_function(zero_map["read_zero"], &zero_map, &[4])
+            .expect("get of a stored 0 must succeed");
+        assert_eq!(zero.registers[&1], 0);
+        assert_eq!(zero.outputs, vec![0]);
     }
 
     #[test]

@@ -4549,6 +4549,122 @@ fn test_parenthesised_conditions_in_ternaries() {
     );
 }
 
+/// `record` of a bare `.aleo` program whose `get` names a missing key
+/// must stop at that instruction: prior steps stay, later instructions
+/// (including a mapping `set`) are not recorded, the error names the
+/// mapping and the key, and the process exit status is reported.
+///
+/// The dialect recorder seeds r0 to 5, so the missing key is 5.
+#[test]
+fn cli_record_missing_mapping_get_halts_and_keeps_prior_steps() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let source_path = tmp.path().join("missing_get.aleo");
+    std::fs::write(
+        &source_path,
+        "program missing_get.aleo;\n\
+         \n\
+         function main:\n\
+         \x20   input r0 as u32.private;\n\
+         \x20   add r0 1u32 into r1;\n\
+         \x20   get balances[r0] into r2;\n\
+         \x20   set r1 into balances[r0];\n\
+         \x20   add r2 10u32 into r3;\n\
+         \x20   output r3 as u32.private;\n",
+    )
+    .expect("write aleo source");
+    let out_dir = tmp.path().join("out");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_codetracer-leo-recorder"))
+        .args([
+            "record",
+            source_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .env_remove("CODETRACER_LEO_RECORDER_DISABLED")
+        .output()
+        .expect("run the recorder");
+
+    // A failed `assert.eq` in the same dialect recorder still writes a
+    // trace and exits 0; a missing `get` follows that halt, so the
+    // command succeeds and the recording is the evidence.
+    assert!(
+        output.status.success(),
+        "record of a halted missing get should still write the partial trace; status={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let ct_print = ct_print_required("cli_record_missing_mapping_get_halts_and_keeps_prior_steps");
+    let ct_files: Vec<_> = std::fs::read_dir(&out_dir)
+        .expect("read_dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "ct"))
+        .collect();
+    assert_eq!(ct_files.len(), 1, "expected one .ct bundle in {out_dir:?}");
+    let printed = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct_files[0])
+        .output()
+        .expect("ct-print --full");
+    assert!(
+        printed.status.success(),
+        "ct-print --full failed: {}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_slice(&printed.stdout).expect("ct-print --full JSON");
+
+    let events = doc["events"].as_array().expect("events");
+    let vars: Vec<(String, Option<i64>)> = events
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
+        .map(|v| {
+            (
+                v["varname"].as_str().unwrap_or("").to_string(),
+                v["value"]["i"].as_i64(),
+            )
+        })
+        .collect();
+    assert!(
+        vars.iter().any(|(n, v)| n == "r1" && *v == Some(6)),
+        "the add before the missing get must stay recorded; vars={vars:?}"
+    );
+    assert!(
+        !vars.iter().any(|(n, _)| n == "r2"),
+        "a missing get must not invent r2=0; vars={vars:?}"
+    );
+    assert!(
+        !vars.iter().any(|(n, _)| n == "r3"),
+        "instructions after the missing get must not be recorded; vars={vars:?}"
+    );
+
+    let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
+    assert_eq!(io_events.len(), 1, "io events: {io_events:?}");
+    let io = io_events[0];
+    assert_eq!(io["io_kind"].as_str(), Some("Error"), "io event: {io}");
+    let text = io["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("balances") && text.contains('5'),
+        "error must name the mapping and the key; text={text}"
+    );
+
+    let returns: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["kind"] == "call_exit" && e["function"] == "main")
+        .map(|e| &e["return_value"])
+        .collect();
+    assert_eq!(returns.len(), 1, "main call_exit: {returns:?}");
+    assert_eq!(
+        returns[0]["kind"].as_str(),
+        Some("Void"),
+        "halted main must return no value; got {}",
+        returns[0]
+    );
+}
+
 #[test]
 fn test_sum_of_array_element_reads() {
     let (doc, source_path) = record_and_dump_full(

@@ -949,6 +949,9 @@ impl LeoTracer {
     fn emit_aleo_dialect_trace(&mut self, source_path: &Path, source_code: &str) {
         let lines: Vec<&str> = source_code.lines().collect();
         let mut i = 0;
+        // Mapping state for this recording. Bare `.aleo` programs start
+        // from an empty store; `set` / `remove` update it as they run.
+        let mut mapping_store = MappingStore::new();
         // Synthesised default values for `input` registers: each
         // declared input gets a distinct, non-zero stand-in (the
         // declaration index plus a small base) so downstream
@@ -1041,6 +1044,116 @@ impl LeoTracer {
                     continue;
                 }
                 let op = tokens[0];
+                if op == "get" {
+                    // `get mapping[rK] into rV`: a missing key halts the
+                    // function the same way a failed `assert.eq` does.
+                    if tokens.len() >= 4 && tokens[2] == "into" {
+                        if let (Some((mapping, key_reg)), Some(dest)) = (
+                            parse_mapping_bracket(tokens[1]),
+                            parse_aleo_dialect_register(tokens[3]),
+                        ) {
+                            let key = registers.get(&key_reg).map(|r| r.value).unwrap_or(0);
+                            let key_str = key.to_string();
+                            match mapping_store.get(&mapping, &key_str) {
+                                Some(value) => {
+                                    let r = AleoDialectReg {
+                                        value,
+                                        type_name: "u32".to_string(),
+                                    };
+                                    registers.insert(dest, r.clone());
+                                    steps.push(AleoDialectStep::Write {
+                                        line: *line_num,
+                                        dest,
+                                        reg: r,
+                                    });
+                                }
+                                None => {
+                                    steps.push(AleoDialectStep::MappingGetMissing {
+                                        line: *line_num,
+                                        text: format!(
+                                            "get {mapping}[{key_str}]: key does not exist"
+                                        ),
+                                    });
+                                    halted = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if op == "get.or_use" {
+                    if tokens.len() >= 5 && tokens[3] == "into" {
+                        if let (Some((mapping, key_reg)), Some(default_reg), Some(dest)) = (
+                            parse_mapping_bracket(tokens[1]),
+                            parse_aleo_dialect_register(tokens[2]),
+                            parse_aleo_dialect_register(tokens[4]),
+                        ) {
+                            let key = registers.get(&key_reg).map(|r| r.value).unwrap_or(0);
+                            let default = registers.get(&default_reg).map(|r| r.value).unwrap_or(0);
+                            let value =
+                                mapping_store.get_or_use(&mapping, &key.to_string(), default);
+                            let r = AleoDialectReg {
+                                value,
+                                type_name: "u32".to_string(),
+                            };
+                            registers.insert(dest, r.clone());
+                            steps.push(AleoDialectStep::Write {
+                                line: *line_num,
+                                dest,
+                                reg: r,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                if op == "set" {
+                    // `set rV into mapping[rK]`
+                    if tokens.len() >= 4 && tokens[2] == "into" {
+                        if let (Some(value_reg), Some((mapping, key_reg))) = (
+                            parse_aleo_dialect_register(tokens[1]),
+                            parse_mapping_bracket(tokens[3]),
+                        ) {
+                            let key = registers.get(&key_reg).map(|r| r.value).unwrap_or(0);
+                            let value = registers.get(&value_reg).map(|r| r.value).unwrap_or(0);
+                            mapping_store.set(&mapping, &key.to_string(), value);
+                            steps.push(AleoDialectStep::MappingWrite { line: *line_num });
+                        }
+                    }
+                    continue;
+                }
+                if op == "remove" {
+                    if tokens.len() >= 2 {
+                        if let Some((mapping, key_reg)) = parse_mapping_bracket(tokens[1]) {
+                            let key = registers.get(&key_reg).map(|r| r.value).unwrap_or(0);
+                            mapping_store.remove(&mapping, &key.to_string());
+                            steps.push(AleoDialectStep::MappingWrite { line: *line_num });
+                        }
+                    }
+                    continue;
+                }
+                if op == "contains" {
+                    if tokens.len() >= 4 && tokens[2] == "into" {
+                        if let (Some((mapping, key_reg)), Some(dest)) = (
+                            parse_mapping_bracket(tokens[1]),
+                            parse_aleo_dialect_register(tokens[3]),
+                        ) {
+                            let key = registers.get(&key_reg).map(|r| r.value).unwrap_or(0);
+                            let present = mapping_store.contains(&mapping, &key.to_string());
+                            let r = AleoDialectReg {
+                                value: i64::from(present),
+                                type_name: "u32".to_string(),
+                            };
+                            registers.insert(dest, r.clone());
+                            steps.push(AleoDialectStep::Write {
+                                line: *line_num,
+                                dest,
+                                reg: r,
+                            });
+                        }
+                    }
+                    continue;
+                }
                 if op == "assert.eq" {
                     // `assert.eq A B`: holds when both operands resolve
                     // to the same value.  An operand that does not
@@ -1239,6 +1352,26 @@ impl LeoTracer {
                                 text,
                             );
                         }
+                    }
+                    AleoDialectStep::MappingGetMissing { line, text } => {
+                        TraceWriter::register_step(
+                            &mut *self.writer,
+                            source_path,
+                            Line(*line as i64),
+                        );
+                        TraceWriter::register_special_event(
+                            &mut *self.writer,
+                            EventLogKind::Error,
+                            "AleoMappingGet",
+                            text,
+                        );
+                    }
+                    AleoDialectStep::MappingWrite { line } => {
+                        TraceWriter::register_step(
+                            &mut *self.writer,
+                            source_path,
+                            Line(*line as i64),
+                        );
                     }
                 }
             }
@@ -2412,7 +2545,11 @@ fn execute_function(
             } => {
                 let key = resolve_operand(&Operand::Register(*key_reg), &registers);
                 let key_str = key.to_string();
-                let value = mapping_store.get(mapping, &key_str).unwrap_or(0);
+                // `get` has no default: a missing key aborts, matching
+                // division by zero in this interpreter.
+                let Some(value) = mapping_store.get(mapping, &key_str) else {
+                    return Err(eyre!("get {mapping}[{key_str}]: key does not exist"));
+                };
                 registers.insert(*value_reg, value);
             }
             AleoInstruction::MappingGetOrUse {
@@ -3228,6 +3365,11 @@ enum AleoDialectStep {
     /// An `assert.eq`; `failure` carries the instruction text when it
     /// did not hold.
     AssertEq { line: u32, failure: Option<String> },
+    /// A `get` whose key is absent: the step is recorded, then the
+    /// function halts.
+    MappingGetMissing { line: u32, text: String },
+    /// A mapping `set` or `remove`, recorded as a step with no register write.
+    MappingWrite { line: u32 },
 }
 
 impl AsAleoRegisterValue for AleoDialectReg {
@@ -6363,6 +6505,69 @@ function main:
         assert_eq!(result.registers[&4], 0);
         // get.or_use with default r1=100 -> r5 = 100
         assert_eq!(result.registers[&5], 100);
+    }
+
+    #[test]
+    fn test_execute_function_missing_get_halts_like_division_by_zero() {
+        let missing = AleoFunction {
+            name: "read_missing".to_string(),
+            is_closure: false,
+            inputs: vec![(0, "u32".to_string())],
+            instructions: vec![
+                AleoInstruction::Add {
+                    src1: Operand::Register(0),
+                    src2: Operand::Literal(1),
+                    dest: 1,
+                },
+                AleoInstruction::MappingGet {
+                    mapping: "balances".to_string(),
+                    key_reg: 0,
+                    value_reg: 2,
+                },
+                AleoInstruction::MappingSet {
+                    mapping: "balances".to_string(),
+                    key_reg: 0,
+                    value_reg: 1,
+                },
+            ],
+            outputs: vec![2],
+        };
+        let func_map: HashMap<&str, &AleoFunction> =
+            [("read_missing", &missing)].into_iter().collect();
+        let mut results = HashMap::new();
+        let mut mapping_store = MappingStore::new();
+        let err = execute_function(&missing, &func_map, &[7], &mut results, &mut mapping_store)
+            .expect_err("get of a missing key must fail AVM execution");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("balances") && msg.contains('7'),
+            "error must name the mapping and the key; got {msg}"
+        );
+        assert!(
+            !mapping_store.contains("balances", "7"),
+            "the set after the failed get must not run"
+        );
+
+        let present = AleoFunction {
+            name: "read_zero".to_string(),
+            is_closure: false,
+            inputs: vec![(0, "u32".to_string())],
+            instructions: vec![AleoInstruction::MappingGet {
+                mapping: "balances".to_string(),
+                key_reg: 0,
+                value_reg: 1,
+            }],
+            outputs: vec![1],
+        };
+        let present_map: HashMap<&str, &AleoFunction> =
+            [("read_zero", &present)].into_iter().collect();
+        let mut store = MappingStore::new();
+        store.set("balances", "4", 0);
+        let mut results = HashMap::new();
+        let ok = execute_function(&present, &present_map, &[4], &mut results, &mut store)
+            .expect("get of a stored 0 must succeed");
+        assert_eq!(ok.registers[&1], 0);
+        assert_eq!(ok.outputs, vec![0]);
     }
 
     // -----------------------------------------------------------------------

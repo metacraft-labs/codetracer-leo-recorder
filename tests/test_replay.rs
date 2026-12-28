@@ -184,6 +184,60 @@ fn replay_div_by_zero_is_an_error() {
     assert!(err.contains("division by zero"), "got: {err}");
 }
 
+const MISSING_GET_PROGRAM: &str = "program missingget.aleo;
+
+function main:
+    input r0 as u32.public;
+    add r0 1u32 into r1;
+    get balances[r0] into r2;
+    set r1 into balances[r0];
+    add r2 10u32 into r3;
+    output r3 as u32.public;
+";
+
+/// `get` of a key that is not in the supplied mapping state fails the
+/// replay the same way a division by zero does: an error, no invented 0,
+/// and the later `set` / `add` never run.
+#[test]
+fn replay_missing_mapping_get_is_an_error() {
+    let err = replay_err(MISSING_GET_PROGRAM, "main", &["7u32"]);
+    assert!(
+        err.contains("balances") && err.contains('7'),
+        "error must name the mapping and the key; got: {err}"
+    );
+    assert!(
+        err.contains("supplied state"),
+        "replay must say the key is not in the supplied state, not that it is absent on chain; got: {err}"
+    );
+    assert!(
+        !err.contains("division by zero"),
+        "missing get must not be reported as division by zero; got: {err}"
+    );
+}
+
+/// `get` of a stored 0 returns 0; `get.or_use`, `contains` and `remove`
+/// keep their existing behaviour on a missing key.
+#[test]
+fn replay_mapping_get_zero_and_missing_key_ops() {
+    let program = "program mapops.aleo;
+
+function main:
+    input r0 as u32.public;
+    set r0 into zeros[r0];
+    get zeros[r0] into r1;
+    get.or_use balances[r0] r0 into r2;
+    contains balances[r0] into r3;
+    remove balances[r0];
+    contains balances[r0] into r4;
+    output r1 as u32.public;
+";
+    let doc = replay(program, "main", &["0u32"]);
+    assert_eq!(
+        register_values(&doc),
+        regs(&[("r0", 0), ("r1", 0), ("r2", 0), ("r3", 0), ("r4", 0),])
+    );
+}
+
 /// `rem` by zero is an error too.
 #[test]
 fn replay_rem_by_zero_is_an_error() {
